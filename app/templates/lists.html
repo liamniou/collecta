@@ -91,10 +91,15 @@
         '<td class="shrink">' + sched + '</td>' +
         '<td class="shrink hide-sm muted">' + (j.created_at ? new Date(j.created_at).toLocaleDateString() : '') + '</td>' +
         '<td class="shrink"><div class="row-actions">' +
+          '<button class="btn ghost sm icon-only" data-rename="' + esc(j.id) + '" title="Rename everywhere">' + ICON('pencil', 15) + '</button>' +
           '<button class="btn danger-ghost sm icon-only" data-del="' + esc(j.id) + '" title="Remove list (and its schedule)">' + ICON('trash', 15) + '</button>' +
         '</div></td></tr>';
     }).join('');
     $('list').querySelectorAll('[data-del]').forEach(b => b.onclick = () => removeJob(b.dataset.del));
+    $('list').querySelectorAll('[data-rename]').forEach(b => b.onclick = () => {
+      const j = JOBS.find(x => x.id === b.dataset.rename);
+      openRename({ id: j.id, list_name: j.list_name, tmdb_list_id: j.tmdb_list_id, published: j.published }, () => load());
+    });
   }
 
   async function removeJob(id) {

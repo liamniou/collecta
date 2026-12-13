@@ -239,6 +239,10 @@
     .dlg-foot { padding:14px 22px 20px; display:flex; justify-content:flex-end; gap:8px; align-items:center; }
     .dlg-foot .muted { margin-right:auto; }
 
+    .rename-scope { margin:0; padding-left:18px; line-height:1.7; }
+    .rename-results { margin-top:12px; display:flex; flex-direction:column; gap:6px; font-size:13px; }
+    .rename-results .row { display:flex; gap:8px; align-items:flex-start; }
+    .rename-results .row .badge { flex-shrink:0; }
     .toast-host { position:fixed; right:20px; bottom:20px; display:flex; flex-direction:column; gap:8px; z-index:100; }
     .toast { background:var(--popover); border:1px solid var(--border); border-radius:10px; padding:12px 16px; font-size:13.5px;
       box-shadow:0 10px 30px -10px rgb(0 0 0 / .3); max-width:380px; animation:dlg-in .15s ease-out; }
@@ -288,6 +292,23 @@
     </div>
   </div>
   <div class="toast-host" id="toastHost"></div>
+
+  <dialog id="renameDlg">
+    <div class="dlg-head"><div style="flex:1"><h3>Rename list</h3><p>Renames it in Collecta and everywhere it's published.</p></div></div>
+    <div class="dlg-body">
+      <div class="field" style="margin-bottom:14px">
+        <label class="label" for="renameInput">New name</label>
+        <input class="input" type="text" id="renameInput" maxlength="200">
+      </div>
+      <div class="muted" id="renameScope"></div>
+      <div id="renameResults" class="rename-results" hidden></div>
+    </div>
+    <div class="dlg-foot">
+      <span class="muted" id="renameMsg"></span>
+      <button class="btn outline" id="renameCancel" type="button">Cancel</button>
+      <button class="btn" id="renameGo" type="button">Rename</button>
+    </div>
+  </dialog>
 
   <script>
     window.ICONS = {{ ICONS | tojson }};
@@ -347,6 +368,61 @@
       window.refreshSidebar = loadSidebar;
       loadSidebar();
       setInterval(loadSidebar, 30000);
+    })();
+  </script>
+  <script>
+    // Shared rename flow. job = {id, list_name, tmdb_list_id, published: [targets]}; onDone(newName).
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      const dlg = $('renameDlg');
+      const esc = (s) => { const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; };
+      const KIND = { ok: 'success', error: 'destructive', warning: 'warning' };
+      const LABEL = { collecta: 'Collecta', tmdb: 'TMDB', radarr: 'Radarr', kometa: 'Kometa' };
+      let current = null, done = null;
+
+      window.openRename = (job, onDone) => {
+        current = job; done = onDone;
+        const pub = new Set(job.published || []);
+        const scope = ['This list, its schedule and the sidebar'];
+        if (job.tmdb_list_id) scope.push('TMDB list #' + esc(job.tmdb_list_id) + ' — recreated under the new name (TMDB can\'t rename lists), so its ID changes');
+        if (pub.has('radarr')) scope.push('Radarr import list — renamed and pointed at the new TMDB list');
+        if (pub.has('kometa')) scope.push('Kometa collection — file rewritten, Plex collection renamed in place');
+        $('renameScope').innerHTML = 'Updates:<ul class="rename-scope">' + scope.map(x => '<li>' + x + '</li>').join('') + '</ul>';
+        $('renameInput').value = job.list_name || '';
+        $('renameResults').hidden = true; $('renameResults').innerHTML = '';
+        $('renameMsg').textContent = '';
+        $('renameGo').hidden = false; $('renameGo').disabled = false;
+        $('renameCancel').textContent = 'Cancel';
+        dlg.showModal();
+        $('renameInput').select();
+      };
+
+      $('renameCancel').onclick = () => dlg.close();
+      $('renameInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('renameGo').click(); } });
+      $('renameGo').onclick = async () => {
+        const name = $('renameInput').value.trim();
+        if (!name) { $('renameMsg').textContent = 'Enter a name.'; return; }
+        if (name === current.list_name) { dlg.close(); return; }
+        $('renameGo').disabled = true; $('renameInput').disabled = true;
+        $('renameMsg').innerHTML = '<span class="spinner" style="vertical-align:middle"></span> Renaming everywhere…';
+        try {
+          const r = await fetch('/api/jobs/' + current.id + '/rename', {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name }),
+          });
+          const d = await r.json();
+          if (!r.ok) { $('renameMsg').textContent = d.error || 'Rename failed.'; return; }
+          const failed = d.results.filter(x => x.status === 'error').length;
+          $('renameResults').innerHTML = d.results.map(x => '<div class="row"><span class="badge ' + (KIND[x.status] || '') + '">' +
+            (LABEL[x.target] || esc(x.target)) + '</span><span class="muted">' + esc(x.detail) + '</span></div>').join('');
+          $('renameResults').hidden = false;
+          $('renameMsg').textContent = failed ? failed + ' step(s) failed' : 'Renamed everywhere.';
+          $('renameGo').hidden = true; $('renameCancel').textContent = 'Close';
+          window.refreshSidebar && window.refreshSidebar();
+          done && done(d.list_name);
+          if (!failed) setTimeout(() => dlg.open && dlg.close(), 1800);
+        } catch (e) { $('renameMsg').textContent = 'Request failed.'; }
+        finally { $('renameGo').disabled = false; $('renameInput').disabled = false; }
+      };
     })();
   </script>
   {% block scripts %}{% endblock %}

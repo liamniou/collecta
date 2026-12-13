@@ -13,7 +13,7 @@ from flask_cors import CORS
 from . import config, content_kb, extract, ingest, metrics, models, tmdb
 from .models import (
     APPROVED, AWAITING_APPROVAL, DONE, EXTRACTING, INGESTING, MATCHING, REJECTED,
-    REVIEW, Job, Match, Publish, Schedule, get_session,
+    REVIEW, Job, JobSource, Match, Publish, Schedule, get_session,
 )
 from .publishers import kometa, radarr, tmdb_list
 
@@ -29,7 +29,8 @@ def _template_helpers():
 
     return {"icon": lambda name, size=16, cls="": Markup(svg(name, size, cls)), "ICONS": ICONS}
 
-# Items are (kind, id): ("job", job_id) for one-off parsings, ("schedule", schedule_id) for scheduled ones.
+# Items are (kind, id): ("job", job_id) for one-off parsings, ("schedule", schedule_id) for scheduled
+# ones and ("import", job_source_id) for sources merged into an existing list.
 _job_queue: "queue.Queue[tuple[str, str | int]]" = queue.Queue()
 
 
@@ -48,6 +49,8 @@ def _worker_loop() -> None:
         try:
             if kind == "schedule":
                 _run_schedule(int(item_id))
+            elif kind == "import":
+                _run_import(int(item_id))
             else:
                 _process_job(str(item_id))
         except Exception:  # noqa: BLE001
@@ -68,15 +71,15 @@ def _set_stage(job_id: str, status: str, stage: str) -> None:
             job.stage = stage
 
 
-def _fail(job_id: str, message: str) -> None:
+def _fail(job_id: str, message: str, what: str = "rescan") -> None:
     with get_session() as session:
         job = session.get(Job, job_id)
         if job:
             job.error = message
             if job.matches:
-                # A failed rescan must not hide a list that already has titles.
+                # A failed rescan/import must not hide a list that already has titles.
                 job.status = AWAITING_APPROVAL
-                job.stage = "Last rescan failed"
+                job.stage = f"Last {what} failed"
             else:
                 job.status = models.ERROR
 
@@ -96,43 +99,47 @@ def _process_job(job_id: str) -> None:
     _parse_into_job(job_id, fresh=True, auto_approve=True, kind="job")
 
 
-def _parse_into_job(job_id: str, fresh: bool, auto_approve: bool, kind: str) -> tuple[int, int, int]:
+def _parse_into_job(job_id: str, fresh: bool, auto_approve: bool, kind: str,
+                    source: tuple[str, str] | None = None) -> tuple[int, int, int]:
     try:
-        result = _parse_into_job_inner(job_id, fresh, auto_approve, kind)
+        result = _parse_into_job_inner(job_id, fresh, auto_approve, kind, source)
     except Exception:
         metrics.PARSE_RUNS.labels(kind, "error").inc()
         raise
     return result
 
 
-def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: str) -> tuple[int, int, int]:
+def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: str,
+                          source: tuple[str, str] | None = None) -> tuple[int, int, int]:
     """Ingest → extract → match, merging only titles not seen in earlier runs of this job.
 
     `fresh` jobs show stage progress and end in review; re-runs of an existing job stay
     silent so the review page keeps working while a scheduled parse is in progress.
+    `source` = (url, content_type) parses another source into this list instead of its own.
     Returns (new matches, new approved matches, titles extracted from the source).
     """
     with get_session() as session:
         job = session.get(Job, job_id)
-        url = job.source_url
-        content_type = job.content_type or "auto"
+        url, content_type = source or (job.source_url, job.content_type or "auto")
 
     def stage(status: str, text: str) -> None:
         if fresh:
             _set_stage(job_id, status, text)
 
-    work_dir = os.path.join(config.JOBS_DIR, str(job_id))
+    work_dir = os.path.join(config.JOBS_DIR, str(job_id) + ("-import" if source else ""))
     list_mode = content_kb.strategy_for(content_type) == "list_page"
 
-    stage(INGESTING, "Fetching the list page" if list_mode else "Downloading & transcribing")
+    prefix = "Importing: " if source else ""
+    stage(INGESTING, prefix + ("Fetching the list page" if list_mode else "Downloading & transcribing"))
     with metrics.stage_timer("ingest"):
         ingested = ingest.ingest(url, work_dir, content_type)
 
-    with get_session() as session:
-        job = session.get(Job, job_id)
-        job.source_text = ingested["source_text"]
+    if not source:
+        with get_session() as session:
+            job = session.get(Job, job_id)
+            job.source_text = ingested["source_text"]
 
-    stage(EXTRACTING, "Finding movie titles")
+    stage(EXTRACTING, prefix + "Finding movie titles")
     with metrics.stage_timer("extract"):
         candidates = extract.extract_titles(
             ingested["source_text"], ingested["image_paths"], list_mode=list_mode
@@ -142,7 +149,7 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
     metrics.PARSE_RUNS.labels(kind, outcome).inc()
     match_started = time.monotonic()
 
-    stage(MATCHING, "Matching posters on TMDB")
+    stage(MATCHING, prefix + "Matching posters on TMDB")
     added = added_approved = 0
     with get_session() as session:
         job = session.get(Job, job_id)
@@ -203,6 +210,37 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
     return added, added_approved, len(candidates)
 
 
+# ---------------------------------------------------------------- imports
+
+def _run_import(source_id: int) -> None:
+    with get_session() as session:
+        src = session.get(JobSource, source_id)
+        if not src:
+            return
+        src.status = "running"
+        job_id, url, content_type = src.job_id, src.url, src.content_type
+    try:
+        added, approved, extracted = _parse_into_job(
+            job_id, fresh=True, auto_approve=True, kind="import", source=(url, content_type))
+    except Exception as exc:  # noqa: BLE001
+        traceback.print_exc()
+        _fail(job_id, traceback.format_exc(limit=3), what="import")
+        _finish_import(source_id, "error", f"Import failed: {exc}", 0, 0)
+        return
+    if not extracted:
+        _finish_import(source_id, "error", "No titles found in this source.", 0, 0)
+        return
+    msg = f"{extracted} titles found, {added} new" + (f" ({approved} auto-approved)" if added else "")
+    _finish_import(source_id, "ok", msg, extracted, added)
+
+
+def _finish_import(source_id: int, status: str, message: str, extracted: int, added: int) -> None:
+    with get_session() as session:
+        src = session.get(JobSource, source_id)
+        if src:
+            src.status, src.message, src.extracted, src.added = status, message, extracted, added
+
+
 # ---------------------------------------------------------------- scheduler
 
 _ACTIVE = ("queued", "running")
@@ -234,6 +272,11 @@ def _enqueue_due_schedules() -> None:
 def _reset_interrupted_schedules() -> None:
     """The queue is in-memory, so runs queued/running at shutdown must be re-picked."""
     with get_session() as session:
+        for src in session.query(JobSource).filter(JobSource.status.in_(_ACTIVE)).all():
+            src.status, src.message = "error", "Interrupted by a restart; import it again."
+            job = session.get(Job, src.job_id)
+            if job and job.status in _ACTIVE_JOB and job.matches:
+                job.status, job.stage = AWAITING_APPROVAL, "Last import was interrupted"
         for s in session.query(Schedule).filter(Schedule.last_status.in_(_ACTIVE)).all():
             s.last_status = "error"
             s.last_message = "Interrupted by a restart; will retry."
@@ -408,6 +451,79 @@ _TARGET_DONE = {"tmdb": "synced", "radarr": "list registered", "kometa": "collec
 _PUBLISHERS = {"tmdb": _do_publish_tmdb, "radarr": _do_publish_radarr, "kometa": _do_publish_kometa}
 
 
+# ---------------------------------------------------------------- rename
+
+def _rename_list(job_id: str, new_name: str) -> dict:
+    """Rename a list everywhere it was published. Returns {list_name, results: [{target, status, detail}]}."""
+    with _job_lock(job_id):
+        with get_session() as session:
+            job = session.get(Job, job_id)
+            if not job:
+                raise LookupError("not found")
+            old_name = job.list_name or ""
+            if new_name == old_name:
+                return {"list_name": old_name, "results": []}
+            slug = kometa.collection_path(new_name)
+            for other in session.query(Job).filter(Job.id != job_id).all():
+                if other.list_name and kometa.collection_path(other.list_name) == slug:
+                    raise ValueError(f"Another list already uses this name: '{other.list_name}'.")
+            published = {p.target for p in job.publishes if p.status == "ok"}
+            old_tmdb = job.tmdb_list_id or ""
+            movies = _approved_movies(session, job_id)
+            source_url, order = job.source_url, job.kometa_order
+            job.list_name = new_name
+            for sched in session.query(Schedule).filter_by(job_id=job_id).all():
+                sched.name = new_name
+
+        results = [{"target": "collecta", "status": "ok", "detail": f"Renamed '{old_name}' to '{new_name}'."}]
+
+        def record(target, status, detail):
+            results.append({"target": target, "status": status, "detail": detail})
+            with get_session() as session:
+                _record_publish(session, job_id, target, status, detail)
+
+        # TMDB v3 can't rename lists, so recreate it under the new name and move everything over.
+        new_tmdb = old_tmdb
+        if old_tmdb and movies:
+            try:
+                created = tmdb_list.create_or_update_list(new_name, movies, None)
+                new_tmdb = created["id"]
+                with get_session() as session:
+                    session.get(Job, job_id).tmdb_list_id = new_tmdb
+                record("tmdb", "ok", f"Recreated as '{new_name}': TMDB list {new_tmdb} "
+                                     f"({created['added']} movies): {created['url']}")
+            except Exception as exc:  # noqa: BLE001
+                record("tmdb", "error", f"Could not recreate the TMDB list under the new name: {exc}")
+
+        moved_ok = True
+        if "radarr" in published and old_tmdb:
+            try:
+                record("radarr", "ok", radarr.rename_import_list(old_name, new_name, old_tmdb, new_tmdb))
+            except Exception as exc:  # noqa: BLE001
+                moved_ok = False
+                record("radarr", "error", str(exc))
+        if "kometa" in published and movies:
+            try:
+                detail = kometa.rename_collection(old_name, new_name, movies, source_url, new_tmdb, order)
+                record("kometa", "ok", detail + " " + kometa.trigger_run(new_name))
+            except Exception as exc:  # noqa: BLE001
+                moved_ok = False
+                record("kometa", "error", str(exc))
+
+        if new_tmdb != old_tmdb:
+            if moved_ok:
+                try:
+                    tmdb_list.delete_list(old_tmdb)
+                    results.append({"target": "tmdb", "status": "ok", "detail": f"Deleted old TMDB list {old_tmdb}."})
+                except Exception as exc:  # noqa: BLE001
+                    record("tmdb", "error", f"Old TMDB list {old_tmdb} could not be deleted: {exc}")
+            else:
+                # Something still reads the old list; deleting it would break that target.
+                results.append({"target": "tmdb", "status": "warning",
+                                "detail": f"Kept old TMDB list {old_tmdb} because a target still uses it."})
+        return {"list_name": new_name, "results": results}
+
+
 def _publish_response(status: str, detail: str):
     if status == "skip":
         return jsonify({"error": detail}), 400
@@ -455,7 +571,26 @@ def _job_dict(session, job: Job) -> dict:
              "next_run_at": _iso(s.next_run_at), "last_run_at": _iso(s.last_run_at)}
             for s in session.query(Schedule).filter_by(job_id=job.id).limit(1)
         ), None),
+        "imports": [
+            {"id": src.id, "url": "" if src.content_type == "pasted_text" else src.url,
+             "content_type": src.content_type, "status": src.status, "message": src.message,
+             "added": src.added, "at": _iso(src.created_at)}
+            for src in sorted(job.sources, key=lambda x: x.id, reverse=True)
+        ],
+        "unsynced": _unsynced(job),
     }
+
+
+def _unsynced(job: Job) -> dict:
+    """Approved titles added after each target's last successful sync (Radarr reads TMDB)."""
+    out = {}
+    for target in ("tmdb", "kometa"):
+        last = max((p.created_at for p in job.publishes if p.target == target and p.status == "ok"),
+                   default=None)
+        if last:
+            out[target] = sum(1 for m in job.matches if m.state == APPROVED and m.tmdb_id
+                              and m.created_at and m.created_at > last)
+    return out
 
 
 def _record_publish(session, job_id: str, target: str, status: str, detail: str) -> None:
@@ -599,15 +734,50 @@ def kometa_run(job_id: str):
 
 
 @app.route("/api/jobs/<job_id>/name", methods=["POST"])
-def update_name(job_id: str):
-    name = (request.get_json(force=True).get("list_name") or "").strip()
+@app.route("/api/jobs/<job_id>/rename", methods=["POST"])
+def rename_job(job_id: str):
+    data = request.get_json(force=True) or {}
+    name = " ".join(str(data.get("list_name") or data.get("name") or "").split())[:200]
+    if not name:
+        return jsonify({"error": "Name can't be empty."}), 400
+    try:
+        return jsonify(_rename_list(job_id, name))
+    except LookupError:
+        return jsonify({"error": "not found"}), 404
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 409
+
+
+@app.route("/api/jobs/<job_id>/import", methods=["POST"])
+def import_into_job(job_id: str):
+    """Parse another link (or pasted text) and merge its titles into this list."""
+    data = request.get_json(force=True) or {}
+    url = (data.get("url") or "").strip()
+    text = (data.get("text") or "").strip()
+    content_type = (data.get("content_type") or "auto").strip() or "auto"
+    if text and not url:
+        url, content_type = text, "pasted_text"
+    if not url:
+        return jsonify({"error": "url or text is required"}), 400
+    if content_type != "pasted_text" and not url.startswith(("http://", "https://")):
+        return jsonify({"error": "A valid http(s) URL is required."}), 400
+    if content_type == "auto":
+        content_type = content_kb.detect(url)
     with get_session() as session:
         job = session.get(Job, job_id)
         if not job:
             return jsonify({"error": "not found"}), 404
-        if name:
-            job.list_name = name
-        return jsonify({"list_name": job.list_name})
+        if job.status in _ACTIVE_JOB:
+            return jsonify({"error": "This list is already being parsed."}), 409
+        if url == job.source_url:
+            return jsonify({"error": "That's this list's own source — use Rescan instead."}), 400
+        src = JobSource(job_id=job_id, url=url, content_type=content_type, status="queued")
+        session.add(src)
+        job.status, job.stage, job.error = models.QUEUED, "Queued import", ""
+        session.flush()
+        source_id = src.id
+    _job_queue.put(("import", source_id))
+    return jsonify({"id": job_id, "import_id": source_id})
 
 
 @app.route("/api/jobs/<job_id>/kometa-order", methods=["POST"])

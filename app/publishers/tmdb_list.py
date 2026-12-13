@@ -96,3 +96,16 @@ def create_or_update_list(name: str, movies: list[dict], existing_list_id: str |
             added += 1
 
     return {"id": str(list_id), "url": f"https://www.themoviedb.org/list/{list_id}", "added": added}
+
+
+def delete_list(list_id: str) -> None:
+    sid = _session_id()
+    if not sid:
+        raise RuntimeError("TMDB is not connected.")
+    resp = requests.delete(f"{_BASE}/list/{list_id}", params=_params(sid), timeout=20)
+    # TMDB has been known to answer a successful v3 list delete with a 500;
+    # treat it as done when the list is gone afterwards.
+    if resp.status_code not in (200, 201, 204):
+        check = requests.get(f"{_BASE}/list/{list_id}", params=_params(), timeout=20)
+        if check.status_code != 404:
+            raise RuntimeError(f"TMDB list delete failed: {resp.status_code} {resp.text[:200]}")

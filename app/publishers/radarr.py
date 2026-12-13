@@ -196,7 +196,7 @@ def add_tmdb_list(list_id: str, list_name: str) -> str:
         "fields": [{"name": "listId", "value": str(list_id)}],
     }
 
-    existing = next((l for l in _get("importlist") if l.get("name") == name), None)
+    existing = _find_import_list(_get("importlist"), name, list_id)
     if existing:
         payload["id"] = existing["id"]
         resp = requests.put(
@@ -223,3 +223,39 @@ def add_tmdb_list(list_id: str, list_name: str) -> str:
     action = "updated" if existing else "added"
     return f"Radarr import list '{name}' {action} (TMDb list {list_id}); triggered sync."
 
+
+
+def _list_id_of(import_list: dict) -> str:
+    return str(next((f.get("value") for f in import_list.get("fields", []) if f.get("name") == "listId"), ""))
+
+
+def _find_import_list(lists: list[dict], name: str, list_id: str) -> dict | None:
+    """Match by name, else by the TMDB list it reads (survives renames done outside Collecta)."""
+    by_name = next((l for l in lists if l.get("name") == name), None)
+    if by_name:
+        return by_name
+    return next((l for l in lists if l.get("implementation") == "TMDbListImport"
+                 and _list_id_of(l) == str(list_id)), None)
+
+
+def rename_import_list(old_name: str, new_name: str, old_list_id: str, new_list_id: str) -> str:
+    """Rename Collecta's import list and point it at `new_list_id`, without triggering a sync."""
+    if not config.RADARR_API_KEY:
+        raise RuntimeError("RADARR_API_KEY is not configured.")
+    old_label = f"Collecta: {old_name}"[:60]
+    new_label = f"Collecta: {new_name}"[:60]
+    existing = _find_import_list(_get("importlist"), old_label, old_list_id)
+    if not existing:
+        raise RuntimeError(f"Radarr import list '{old_label}' not found.")
+    existing["name"] = new_label
+    for field in existing.get("fields", []):
+        if field.get("name") == "listId":
+            field["value"] = str(new_list_id)
+    resp = requests.put(
+        f"{config.RADARR_URL}/api/v3/importlist/{existing['id']}",
+        json=existing, headers=_headers(), timeout=30,
+    )
+    if resp.status_code not in (200, 201, 202):
+        raise RuntimeError(f"Radarr import list rename failed: {resp.status_code} {resp.text[:200]}")
+    moved = f", now reads TMDb list {new_list_id}" if str(new_list_id) != str(old_list_id) else ""
+    return f"Renamed Radarr import list to '{new_label}'{moved}."

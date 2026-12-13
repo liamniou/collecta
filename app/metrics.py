@@ -9,7 +9,7 @@ from prometheus_client.core import GaugeMetricFamily
 
 disable_created_metrics()
 
-PARSE_KINDS = ("job", "schedule")
+PARSE_KINDS = ("job", "schedule", "import")
 # ok: titles found · no_text: nothing could be fetched · no_titles: text but no films · error: exception
 PARSE_OUTCOMES = ("ok", "no_text", "no_titles", "error")
 

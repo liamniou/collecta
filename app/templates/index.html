@@ -24,8 +24,19 @@
           <button class="type-pill" id="openPaste" type="button">{{ icon('clipboard', 14) }}Paste text…</button>
         </div>
       </div>
+      <div class="field">
+        <label class="label">Add titles to</label>
+        <div class="seg" id="destSeg">
+          <button type="button" data-dest="new" class="on">{{ icon('plus', 14) }}New list</button>
+          <button type="button" data-dest="existing">{{ icon('lists', 14) }}Existing list</button>
+        </div>
+        <div id="destPick" hidden style="margin-top:10px">
+          <select id="destJob"></select>
+          <div class="hint">New titles are merged into the list; titles already in it are skipped.</div>
+        </div>
+      </div>
       <div style="display:flex; gap:12px; align-items:center">
-        <button class="btn" id="go">{{ icon('analyze', 16) }}Analyze</button>
+        <button class="btn" id="go">{{ icon('analyze', 16) }}<span id="goLabel">Analyze</span></button>
         <span class="muted" id="msg"></span>
       </div>
     </div>
@@ -83,19 +94,50 @@
   });
   $('url').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('go').click(); });
 
+  // ---- destination: new list or merge into an existing one ----
+  let dest = 'new';
+  function setDest(d) {
+    dest = d;
+    $('destSeg').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.dest === d));
+    $('destPick').hidden = d !== 'existing';
+    $('goLabel').textContent = d === 'existing' ? 'Analyze & add' : 'Analyze';
+    $('submitPaste').textContent = d === 'existing' ? 'Analyze & add' : 'Analyze';
+  }
+  $('destSeg').querySelectorAll('button').forEach(b => b.onclick = () => setDest(b.dataset.dest));
+
+  async function loadDestinations(preselect) {
+    try {
+      const jobs = ((await (await fetch('/api/jobs')).json()).jobs || []).filter(j => j.count || j.list_name);
+      $('destJob').innerHTML = '<option value="">Select a list…</option>' + jobs.map(j =>
+        '<option value="' + esc(j.id) + '">' + esc((j.list_name || j.source_url) + ' — ' + j.count + ' titles') + '</option>').join('');
+      if (preselect && jobs.some(j => j.id === preselect)) { $('destJob').value = preselect; setDest('existing'); }
+    } catch (e) { /* ignore */ }
+  }
+
+  // Returns the list page to open, or null (error shown in `say`).
+  async function submit(body, say) {
+    let endpoint = '/api/jobs';
+    if (dest === 'existing') {
+      const id = $('destJob').value;
+      if (!id) { say('Pick a list to add the titles to.'); return null; }
+      endpoint = '/api/jobs/' + encodeURIComponent(id) + '/import';
+    }
+    const r = await fetch(endpoint, { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    const data = await r.json();
+    if (r.ok && data.id) return '/job/' + data.id;
+    say(data.error || 'Failed.');
+    return null;
+  }
+
   $('go').onclick = async () => {
     const url = $('url').value.trim();
     if (!url) { $('msg').textContent = 'Enter a link first.'; return; }
-    $('go').disabled = true; $('msg').textContent = 'Creating job…';
+    $('go').disabled = true; $('msg').textContent = dest === 'existing' ? 'Starting import…' : 'Creating job…';
     try {
-      const r = await fetch('/api/jobs', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ url, content_type: selectedType })
-      });
-      const data = await r.json();
-      if (data.id) { location.href = '/job/' + data.id; }
-      else { $('msg').textContent = data.error || 'Failed.'; $('go').disabled = false; }
-    } catch (e) { $('msg').textContent = 'Request failed.'; $('go').disabled = false; }
+      const next = await submit({ url, content_type: selectedType }, m => { $('msg').textContent = m; });
+      if (next) { location.href = next; return; }
+    } catch (e) { $('msg').textContent = 'Request failed.'; }
+    $('go').disabled = false;
   };
 
   const pasteDlg = $('pasteDlg');
@@ -106,13 +148,8 @@
     if (!text) return;
     $('submitPaste').disabled = true;
     try {
-      const r = await fetch('/api/jobs', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ text })
-      });
-      const data = await r.json();
-      if (data.id) { location.href = '/job/' + data.id; }
-      else { toast(data.error || 'Failed.', 'error'); }
+      const next = await submit({ text }, m => toast(m, 'error'));
+      if (next) { location.href = next; return; }
     } catch (e) { toast('Request failed.', 'error'); }
     $('submitPaste').disabled = false;
   };
@@ -139,5 +176,6 @@
 
   loadTypes();
   loadRecent();
+  loadDestinations(new URLSearchParams(location.search).get('into'));
 </script>
 {% endblock %}

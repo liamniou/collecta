@@ -187,6 +187,24 @@ rejections and publish links are kept) instead of recreating the list, and a fai
 leaves the existing titles visible. Publishes are serialized per list so concurrent clicks and
 scheduled runs can't create duplicate TMDB lists. Deleting a list also deletes its schedule.
 
+### Renaming a list
+`POST /api/jobs/<id>/rename {"name": ...}` (UI: pencil on the list page or the Lists table)
+renames the list everywhere in one step: the list and its schedule; the TMDB list (v3 can't
+rename, so it is recreated under the new name and the **TMDB list ID changes**); the Radarr
+import list (renamed and repointed, no sync triggered); and the Kometa collection (file
+rewritten under the new slug, old file unregistered from `config.yml` and deleted, Plex
+collection renamed in place via Kometa's Plex url/token so no duplicate appears). The old TMDB
+list is deleted only after every target moved off it. Names whose Kometa slug collides with
+another list are rejected.
+
+### Adding titles to an existing list
+On Analyze, **Add titles to → Existing list** (or **Add titles** on a list page, which opens
+`/?into=<id>`) calls `POST /api/jobs/<id>/import {url, content_type}` or `{text}`. The source is
+parsed with the normal pipeline and merged like a rescan (known titles skipped, confident
+matches auto-approved). Each import is recorded in `job_sources` and shown under **Imported
+sources**; Rescan and schedules only re-read the list's main source. The Publish card shows
+"N new titles not synced yet" for TMDB/Kometa until the next sync (`unsynced` in the job API).
+
 ## 6c. Monitoring
 
 `GET /metrics` (Prometheus format), scraped by Alloy (`job="collecta"`, `192.168.0.237:5053`).

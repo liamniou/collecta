@@ -4,6 +4,9 @@ import os
 import re
 from datetime import date
 
+import requests
+import yaml
+
 from .. import config
 
 
@@ -115,3 +118,72 @@ def _register_in_config(rel_path: str) -> bool:
     with open(config_path, "w", encoding="utf-8") as fh:
         fh.writelines(lines)
     return True
+
+
+def collection_path(list_name: str) -> str:
+    return f"config/collecta-{_slug(list_name)}.yml"
+
+
+def _unregister_in_config(rel_path: str) -> bool:
+    config_path = os.path.join(config.KOMETA_CONFIG_DIR, "config.yml")
+    with open(config_path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    kept = [ln for ln in lines if ln.strip() != f"- file: {rel_path}"]
+    if len(kept) == len(lines):
+        return False
+    with open(config_path, "w", encoding="utf-8") as fh:
+        fh.writelines(kept)
+    return True
+
+
+def _plex() -> tuple[str, dict, str]:
+    """(base url, headers, section key) for the Kometa library, read from Kometa's own config."""
+    with open(os.path.join(config.KOMETA_CONFIG_DIR, "config.yml"), encoding="utf-8") as fh:
+        plex = (yaml.safe_load(fh) or {}).get("plex") or {}
+    url, token = str(plex.get("url") or "").rstrip("/"), str(plex.get("token") or "")
+    if not url or not token:
+        raise RuntimeError("No Plex url/token in Kometa config.")
+    headers = {"X-Plex-Token": token, "Accept": "application/json"}
+    resp = requests.get(f"{url}/library/sections", headers=headers, timeout=20)
+    resp.raise_for_status()
+    sections = resp.json().get("MediaContainer", {}).get("Directory", [])
+    key = next((d["key"] for d in sections if d.get("title") == config.KOMETA_LIBRARY), None)
+    if not key:
+        raise RuntimeError(f"Plex library '{config.KOMETA_LIBRARY}' not found.")
+    return url, headers, key
+
+
+def rename_plex_collection(old_name: str, new_name: str) -> str:
+    """Rename the existing Plex collection so Kometa updates it instead of creating a duplicate."""
+    url, headers, key = _plex()
+    resp = requests.get(f"{url}/library/sections/{key}/collections", headers=headers, timeout=20)
+    resp.raise_for_status()
+    items = resp.json().get("MediaContainer", {}).get("Metadata", [])
+    item = next((c for c in items if c.get("title") == old_name), None)
+    if not item:
+        return "No Plex collection with the old name (Kometa will create it)."
+    resp = requests.put(
+        f"{url}/library/sections/{key}/all", headers=headers, timeout=20,
+        params={"type": 18, "id": item["ratingKey"], "title.value": new_name, "title.locked": 1},
+    )
+    resp.raise_for_status()
+    return "Renamed the Plex collection."
+
+
+def rename_collection(old_name: str, new_name: str, movies: list[dict], source_url: str = "",
+                      tmdb_list_id: str = "", collection_order: str = config.DEFAULT_KOMETA_ORDER) -> str:
+    """Rewrite the collection under the new name, drop the old file and rename it in Plex."""
+    try:
+        plex_note = rename_plex_collection(old_name, new_name)
+    except Exception as exc:  # noqa: BLE001 - the old Plex collection may linger; not fatal
+        plex_note = f"Could not rename the Plex collection ({exc}); remove the old one manually."
+    detail = create_collection(new_name, movies, source_url, tmdb_list_id, collection_order)
+    old_rel, new_rel = collection_path(old_name), collection_path(new_name)
+    if old_rel != new_rel:
+        _unregister_in_config(old_rel)
+        try:
+            os.remove(os.path.join(config.KOMETA_CONFIG_DIR, os.path.basename(old_rel)))
+        except FileNotFoundError:
+            pass
+        detail += f" Removed {old_rel}."
+    return f"{detail} {plex_note}"

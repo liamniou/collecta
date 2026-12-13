@@ -57,6 +57,7 @@ class Job(Base):
     candidates = relationship("Candidate", back_populates="job", cascade="all, delete-orphan")
     matches = relationship("Match", back_populates="job", cascade="all, delete-orphan")
     publishes = relationship("Publish", back_populates="job", cascade="all, delete-orphan")
+    sources = relationship("JobSource", back_populates="job", cascade="all, delete-orphan")
 
 
 class Candidate(Base):
@@ -83,6 +84,8 @@ class Match(Base):
     overview = Column(Text, default="")
     state = Column(String(20), default=REVIEW)
     alternates_json = Column(Text, default="[]")
+    # NULL for matches created before this column existed; those count as already synced.
+    created_at = Column(DateTime, default=datetime.utcnow)
 
     job = relationship("Job", back_populates="matches")
 
@@ -105,6 +108,23 @@ class Publish(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
     job = relationship("Job", back_populates="publishes")
+
+
+class JobSource(Base):
+    """An extra source whose titles were imported (merged) into an existing list."""
+    __tablename__ = "job_sources"
+
+    id = Column(Integer, primary_key=True)
+    job_id = Column(String(16), ForeignKey("jobs.id"), index=True)
+    url = Column(Text, nullable=False)  # pasted text is stored here too (content_type=pasted_text)
+    content_type = Column(String(30), default="auto")
+    status = Column(String(20), default="queued")  # queued | running | ok | error
+    extracted = Column(Integer, default=0)
+    added = Column(Integer, default=0)
+    message = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    job = relationship("Job", back_populates="sources")
 
 
 class Schedule(Base):
@@ -165,6 +185,9 @@ def _migrate():
                 f"ALTER TABLE jobs ADD COLUMN kometa_order TEXT NOT NULL "
                 f"DEFAULT '{config.DEFAULT_KOMETA_ORDER}'"
             )
+        match_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(matches)")}
+        if "created_at" not in match_cols:
+            conn.exec_driver_sql("ALTER TABLE matches ADD COLUMN created_at DATETIME")
         sched_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(schedules)")}
         if "last_extracted" not in sched_cols:
             conn.exec_driver_sql("ALTER TABLE schedules ADD COLUMN last_extracted INTEGER DEFAULT 0")

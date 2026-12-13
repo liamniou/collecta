@@ -2,6 +2,7 @@
 {% block title %}List{% endblock %}
 {% block topbar_title %}<a class="crumb" href="/lists">Lists</a>{{ icon('chevron-right', 14, 'muted') }}<span class="cur" id="crumbName">Loading…</span>{% endblock %}
 {% block actions %}
+  <a class="btn outline sm" id="importJob" title="Parse another link or text and add its titles to this list">{{ icon('plus', 15) }}<span class="hide-sm">Add titles</span></a>
   <button class="btn outline sm" id="scheduleJob" hidden></button>
   <button class="btn outline sm" id="rescanJob" title="Re-parse the source and add new titles">{{ icon('refresh', 15) }}<span class="hide-sm">Rescan</span></button>
   <button class="btn danger-ghost sm icon-only" id="removeJob" title="Remove list">{{ icon('trash', 15) }}</button>
@@ -9,9 +10,19 @@
 {% block style %}
 <style>
   .list-head { display:flex; flex-direction:column; gap:6px; margin-bottom:20px; }
-  .listname-input { font-size:22px; font-weight:600; letter-spacing:-.02em; height:44px; border-color:transparent; box-shadow:none;
-    background:transparent !important; padding:0 8px; margin-left:-9px; }
-  .listname-input:hover { border-color:var(--border); }
+  .name-row { display:flex; align-items:center; gap:6px; min-width:0; }
+  .list-title { font-size:22px; font-weight:600; letter-spacing:-.02em; margin:0; cursor:pointer;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .tgt-sub.pending { color:var(--warning); }
+  .src-item { padding:10px 0; border-top:1px solid var(--border); font-size:12.5px; min-width:0; }
+  .src-item:first-child { border-top:0; padding-top:0; }
+  .src-item .src-head { display:flex; align-items:center; gap:8px; margin-bottom:3px; }
+  .src-item .src-head .when { margin-left:auto; color:var(--muted-foreground); font-size:12px; }
+  .src-item a, .src-item .src-url { color:var(--foreground); text-decoration:none; overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; display:block; }
+  .src-item a:hover { text-decoration:underline; text-underline-offset:2px; }
+  .src-item .src-msg { color:var(--muted-foreground); }
+  .src-item .src-msg.error { color:var(--destructive); }
   .source-line { display:flex; align-items:center; gap:6px; font-size:13px; color:var(--muted-foreground); min-width:0; }
   .source-line a { text-decoration:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .source-line a:hover { color:var(--foreground); text-decoration:underline; }
@@ -86,7 +97,10 @@
   <div class="alert" id="status"><span class="spinner"></span><div>Loading…</div></div>
 
   <div class="list-head" id="listnameRow" hidden>
-    <input type="text" id="listname" class="input listname-input" placeholder="List name" title="Click to rename">
+    <div class="name-row">
+      <h1 class="list-title" id="listname" title="Rename">List</h1>
+      <button class="btn ghost sm icon-only" id="renameBtn" title="Rename everywhere">{{ icon('pencil', 15) }}</button>
+    </div>
     <div class="source-line" id="sourceLine"></div>
   </div>
 
@@ -166,6 +180,14 @@
           </div>
         </div>
 
+        <div class="card" id="sourcesSection" hidden>
+          <div class="card-header" style="align-items:center">
+            <div class="grow"><h2 class="card-title">Imported sources</h2>
+              <p class="card-desc">Other links merged into this list. Rescan only re-reads the main source.</p></div>
+          </div>
+          <div class="card-body"><div id="sources"></div></div>
+        </div>
+
         <div class="card" id="activitySection" hidden>
           <div class="card-header"><div class="grow"><h2 class="card-title">Activity</h2></div></div>
           <div class="card-body"><div class="log" id="log"></div>
@@ -208,7 +230,8 @@
       const r = await fetch('/api/jobs/' + JOB_ID);
       JOB = await r.json();
       renderKometaOrder();
-      if (document.activeElement !== $('listname')) $('listname').value = JOB.list_name || '';
+      $('listname').textContent = JOB.list_name || 'Untitled list';
+      $('importJob').href = '/?into=' + encodeURIComponent(JOB_ID);
       $('crumbName').textContent = JOB.list_name || 'Untitled list';
       document.title = (JOB.list_name || 'List') + ' · Collecta';
       renderSource();
@@ -219,6 +242,7 @@
         $('review').hidden = false;
         renderGrid();
         renderLog();
+        renderImports();
         updatePublishButtons();
         if (JOB.radarr_status && Object.keys(JOB.radarr_status).length)
           applyRadarrStatus(JOB.radarr_status, JOB.radarr_checked_at);
@@ -303,7 +327,7 @@
         st.className = 'alert destructive';
         st.innerHTML = ICON('alert') + '<div><b>Parsing failed</b><pre>' + esc(JOB.error || '') + '</pre></div>';
       } else {
-        st.innerHTML = '<span class="spinner"></span><div><b>' + esc(map[JOB.status] || JOB.status) + '</b>' +
+        st.innerHTML = '<span class="spinner"></span><div><b>' + esc(JOB.stage || map[JOB.status] || JOB.status) + '</b>' +
           '<div class="muted">This usually takes 10–60 seconds.</div></div>';
       }
     }
@@ -313,6 +337,29 @@
       if (JOB.content_type === 'pasted_text') { el.innerHTML = ICON('clipboard', 14) + '<span>Pasted text</span>'; return; }
       el.innerHTML = ICON('link', 14) + '<a href="' + esc(JOB.source_url) + '" target="_blank" rel="noopener">' + esc(JOB.source_url) + '</a>';
     }
+
+    function renderImports() {
+      const items = JOB.imports || [];
+      $('sourcesSection').hidden = !items.length;
+      const KIND = { ok:'success', error:'destructive', running:'info', queued:'info' };
+      $('sources').innerHTML = items.map(x => {
+        const label = x.content_type === 'pasted_text' ? 'Pasted text' : x.url;
+        const link = x.url ? '<a href="' + esc(x.url) + '" target="_blank" rel="noopener" title="' + esc(x.url) + '">' + esc(label) + '</a>'
+                           : '<span class="src-url">' + esc(label) + '</span>';
+        return '<div class="src-item"><div class="src-head"><span class="badge ' + (KIND[x.status] || '') + '">' +
+          (x.status === 'ok' ? '+' + x.added + ' new' : esc(x.status)) + '</span>' +
+          '<span class="when">' + esc(ago(x.at)) + '</span></div>' + link +
+          (x.message ? '<div class="src-msg' + (x.status === 'error' ? ' error' : '') + '">' + esc(x.message) + '</div>' : '') + '</div>';
+      }).join('');
+    }
+
+    function startRename() {
+      if (!JOB) return;
+      const published = [...new Set((JOB.publishes || []).filter(p => p.status === 'ok').map(p => p.target))];
+      openRename({ id: JOB_ID, list_name: JOB.list_name, tmdb_list_id: JOB.tmdb_list_id, published }, () => poll());
+    }
+    $('renameBtn').onclick = startRename;
+    $('listname').onclick = startRename;
 
     function card(m) {
       const el = document.createElement('div');
@@ -479,7 +526,10 @@
         const sub = $('sub' + key), dot = $('dot' + key), btn = $('pub' + key);
         dot.className = 'dot ' + (failed ? 'error' : done ? 'ok' : '');
         sub.className = 'tgt-sub' + (failed ? ' error' : '');
+        const pending = done && !failed ? ((JOB.unsynced || {})[t] || 0) : 0;
+        sub.classList.toggle('pending', pending > 0);
         if (failed) { sub.textContent = 'Last attempt failed ' + ago(l.at); sub.title = l.detail; }
+        else if (pending) { sub.textContent = pending + ' new title' + (pending > 1 ? 's' : '') + ' not synced yet'; sub.title = ok ? ok.detail : ''; }
         else if (done) { sub.innerHTML = doneText(ok); sub.title = ok ? ok.detail : ''; }
         else { sub.textContent = blocked || todoText; sub.title = ''; }
         btn.innerHTML = done ? ICON('refresh', 14) + updateLabel : ICON('plus', 14) + createLabel;
@@ -621,16 +671,6 @@
         else $('tmdbConnect').textContent = 'Not approved yet — approve in TMDB then click again.';
       };
     }
-
-    $('listname').onchange = async () => {
-      const name = $('listname').value.trim();
-      if (!name) return;
-      await fetch('/api/jobs/' + JOB_ID + '/name', {
-        method:'POST', headers:{'Content-Type':'application/json'},
-        body: JSON.stringify({ list_name: name })
-      });
-      if (JOB) JOB.list_name = name;
-    };
 
     $('removeJob').onclick = async () => {
       if (!confirm('Remove this list from Collecta? Its schedule is removed too; published TMDB/Radarr/Kometa lists are kept.')) return;
