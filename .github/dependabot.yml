@@ -19,6 +19,11 @@ updates:
       day: "monday"
     labels:
       - "dependencies"
+    ignore:
+      # The pinned Camoufox browser build (see Dockerfile) only speaks the Playwright protocol of
+      # this version; newer releases fail with "downloadOptions.legacyInterceptor". Bump together.
+      - dependency-name: "playwright"
+      - dependency-name: "camoufox"
   - package-ecosystem: "github-actions"
     assignees:
       - "liamniou"
