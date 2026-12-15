@@ -161,7 +161,8 @@ def rename_plex_collection(old_name: str, new_name: str) -> str:
     items = resp.json().get("MediaContainer", {}).get("Metadata", [])
     item = next((c for c in items if c.get("title") == old_name), None)
     if not item:
-        return "No Plex collection with the old name (Kometa will create it)."
+        return (f"No Plex collection named '{old_name}' found; Kometa will create '{new_name}'. "
+                "If an old collection remains in Plex, remove it manually.")
     resp = requests.put(
         f"{url}/library/sections/{key}/all", headers=headers, timeout=20,
         params={"type": 18, "id": item["ratingKey"], "title.value": new_name, "title.locked": 1},
@@ -170,20 +171,72 @@ def rename_plex_collection(old_name: str, new_name: str) -> str:
     return "Renamed the Plex collection."
 
 
-def rename_collection(old_name: str, new_name: str, movies: list[dict], source_url: str = "",
-                      tmdb_list_id: str = "", collection_order: str = config.DEFAULT_KOMETA_ORDER) -> str:
-    """Rewrite the collection under the new name, drop the old file and rename it in Plex."""
+def _read_collection(path: str) -> tuple[str, str, str]:
+    """(collection name, tmdb_list id, source line) from a Collecta-written Kometa file."""
+    name = tmdb = source = ""
     try:
-        plex_note = rename_plex_collection(old_name, new_name)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        data = yaml.safe_load(text) or {}
+    except (OSError, yaml.YAMLError):
+        return name, tmdb, source
+    for ln in text.splitlines():
+        if ln.startswith("# Source:"):
+            source = ln[len("# Source:"):].strip()
+            break
+    cols = data.get("collections") or {}
+    if isinstance(cols, dict) and cols:
+        name, body = next(iter(cols.items()))
+        tmdb = str((body or {}).get("tmdb_list") or "")
+    return str(name), tmdb, source
+
+
+def find_published(old_name: str, tmdb_list_id: str = "", source_url: str = "") -> tuple[str, str]:
+    """Locate the file Collecta actually published for this list: (filename, collection name).
+
+    The stored list name can drift from what was published, so match by the
+    expected filename first, then by the TMDB list the file reads, then by source.
+    Returns ("", "") when nothing matches.
+    """
+    expected = os.path.basename(collection_path(old_name))
+    files = sorted(f for f in os.listdir(config.KOMETA_CONFIG_DIR)
+                   if f.startswith("collecta-") and f.endswith(".yml"))
+    if expected in files:
+        name, _, _ = _read_collection(os.path.join(config.KOMETA_CONFIG_DIR, expected))
+        return expected, name or old_name
+    parsed = {f: _read_collection(os.path.join(config.KOMETA_CONFIG_DIR, f)) for f in files}
+    if tmdb_list_id:
+        hits = [f for f, (_, t, _) in parsed.items() if t == str(tmdb_list_id)]
+        if len(hits) == 1:
+            return hits[0], parsed[hits[0]][0]
+    src = " ".join((source_url or "").split())[:200]
+    if src:
+        hits = [f for f, (_, _, s) in parsed.items() if s == src]
+        if len(hits) == 1:
+            return hits[0], parsed[hits[0]][0]
+    return "", ""
+
+
+def rename_collection(old_name: str, new_name: str, movies: list[dict], source_url: str = "",
+                      tmdb_list_id: str = "", collection_order: str = config.DEFAULT_KOMETA_ORDER,
+                      old_tmdb_list_id: str = "") -> str:
+    """Rewrite the collection under the new name, drop the old file and rename it in Plex."""
+    old_file, published_name = find_published(old_name, old_tmdb_list_id, source_url)
+    plex_old = published_name or old_name
+    try:
+        plex_note = rename_plex_collection(plex_old, new_name)
     except Exception as exc:  # noqa: BLE001 - the old Plex collection may linger; not fatal
         plex_note = f"Could not rename the Plex collection ({exc}); remove the old one manually."
     detail = create_collection(new_name, movies, source_url, tmdb_list_id, collection_order)
-    old_rel, new_rel = collection_path(old_name), collection_path(new_name)
-    if old_rel != new_rel:
-        _unregister_in_config(old_rel)
+    new_file = os.path.basename(collection_path(new_name))
+    if not old_file:
+        detail += (f" Could not find the old Kometa file for '{old_name}'; "
+                   "check for a leftover collecta-*.yml and Plex collection.")
+    elif old_file != new_file:
+        _unregister_in_config(f"config/{old_file}")
         try:
-            os.remove(os.path.join(config.KOMETA_CONFIG_DIR, os.path.basename(old_rel)))
+            os.remove(os.path.join(config.KOMETA_CONFIG_DIR, old_file))
         except FileNotFoundError:
             pass
-        detail += f" Removed {old_rel}."
+        detail += f" Removed config/{old_file}."
     return f"{detail} {plex_note}"

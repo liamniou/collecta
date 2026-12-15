@@ -504,7 +504,8 @@ def _rename_list(job_id: str, new_name: str) -> dict:
                 record("radarr", "error", str(exc))
         if "kometa" in published and movies:
             try:
-                detail = kometa.rename_collection(old_name, new_name, movies, source_url, new_tmdb, order)
+                detail = kometa.rename_collection(old_name, new_name, movies, source_url, new_tmdb, order,
+                                                  old_tmdb_list_id=old_tmdb)
                 record("kometa", "ok", detail + " " + kometa.trigger_run(new_name))
             except Exception as exc:  # noqa: BLE001
                 moved_ok = False

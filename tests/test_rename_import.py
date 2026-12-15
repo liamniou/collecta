@@ -101,6 +101,27 @@ class KometaRenameTests(unittest.TestCase):
         self.assertIn("- file: config/collecta-new-name.yml", cfg)
         self.assertIn("remove the old one manually", detail)
 
+    def test_finds_published_file_when_stored_name_drifted(self):
+        (self.root / "config.yml").write_text(
+            "libraries:\n  Films:\n    collection_files:\n    - file: config/collecta-top-3-of-2026.yml\n")
+        (self.root / "collecta-top-3-of-2026.yml").write_text(
+            "# Source: https://example.com/a\ncollections:\n  \"Top 3 of 2026\":\n    tmdb_list: 100\n")
+        with patch.object(kometa, "rename_plex_collection", return_value="ok") as plex:
+            detail = kometa.rename_collection("Top 2026", "Best of 2026", [{"tmdb_id": 1}],
+                                              "https://example.com/a", "200", old_tmdb_list_id="100")
+        plex.assert_called_once_with("Top 3 of 2026", "Best of 2026")
+        self.assertFalse((self.root / "collecta-top-3-of-2026.yml").exists())
+        cfg = (self.root / "config.yml").read_text()
+        self.assertNotIn("collecta-top-3-of-2026.yml", cfg)
+        self.assertIn("- file: config/collecta-best-of-2026.yml", cfg)
+        self.assertIn("Removed config/collecta-top-3-of-2026.yml", detail)
+
+    def test_warns_when_old_file_cannot_be_found(self):
+        (self.root / "collecta-old-name.yml").unlink()
+        with patch.object(kometa, "rename_plex_collection", return_value="ok"):
+            detail = kometa.rename_collection("Old Name", "New Name", [{"tmdb_id": 1}])
+        self.assertIn("Could not find the old Kometa file", detail)
+
 
 class ImportTests(unittest.TestCase):
     def setUp(self):
