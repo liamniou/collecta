@@ -1052,6 +1052,103 @@ def _apply_schedule_fields(s: Schedule, data: dict) -> str | None:
     return None
 
 
+# ---- Kometa ----
+
+@app.route("/kometa")
+def kometa_page():
+    return render_template("kometa.html")
+
+
+@app.route("/api/kometa/status")
+def kometa_status_api():
+    from . import kometa_status
+    try:
+        data = kometa_status.status()
+        data["runs"] = kometa_status.runs(25)
+    except Exception as exc:  # noqa: BLE001 - e.g. logs dir not mounted
+        return jsonify({"error": str(exc)}), 500
+    return jsonify(data)
+
+
+@app.route("/api/kometa/runs/<run_id>")
+def kometa_run_details(run_id: str):
+    from . import kometa_status
+    try:
+        return jsonify(kometa_status.run_details(run_id))
+    except (ValueError, FileNotFoundError):
+        return jsonify({"error": "not found"}), 404
+
+
+@app.route("/api/kometa/runs/<run_id>/log")
+def kometa_run_log(run_id: str):
+    from . import kometa_status
+    lines = max(50, min(int(request.args.get("lines") or 400), 3000))
+    try:
+        return jsonify(kometa_status.log_tail(run_id, lines, request.args.get("level", "")))
+    except (ValueError, FileNotFoundError):
+        return jsonify({"error": "not found"}), 404
+
+
+def _collecta_collections(session) -> dict:
+    """Plex collection title -> (job id, list name, Kometa file stem) for lists published to Kometa."""
+    out = {}
+    for job in session.query(Job).all():
+        if any(p.target == "kometa" and p.status == "ok" for p in job.publishes) and job.list_name:
+            stem = os.path.basename(kometa.collection_path(job.list_name))[:-4]
+            out[job.list_name] = {"job_id": job.id, "file": stem}
+    return out
+
+
+@app.route("/api/kometa/collections")
+def kometa_collections():
+    from . import kometa_status
+    try:
+        items = kometa_status.plex_collections()
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not read Plex collections: {exc}"}), 502
+    with get_session() as session:
+        ours = _collecta_collections(session)
+    for c in items:
+        c["collecta"] = ours.get(c["title"])
+    in_plex = {c["title"] for c in items}
+    missing = [{"title": t, **v} for t, v in ours.items() if t not in in_plex]
+    return jsonify({"collections": items, "missing": missing, "library": config.KOMETA_LIBRARY})
+
+
+@app.route("/api/kometa/run", methods=["POST"])
+def kometa_start_run():
+    from . import kometa_status
+    data = request.get_json(force=True) or {}
+    mode, value = data.get("mode", ""), (data.get("value") or "").strip()
+    with get_session() as session:
+        ours = _collecta_collections(session)
+    if mode == "collecta":
+        files = [v["file"] for v in ours.values()
+                 if os.path.exists(os.path.join(config.KOMETA_CONFIG_DIR, v["file"] + ".yml"))]
+        if not files:
+            return jsonify({"error": "No Collecta collections have been published to Kometa yet."}), 400
+        mode, value = "files", "|".join(files)
+    elif mode == "collection":
+        try:
+            known = {c["title"] for c in kometa_status.plex_collections()} | set(ours)
+        except Exception:  # noqa: BLE001
+            known = set(ours)
+        if value not in known:
+            return jsonify({"error": "Unknown collection."}), 400
+    elif mode != "library":
+        return jsonify({"error": "Unknown run type."}), 400
+    latest = kometa_status.runs(1)
+    if latest and latest[0]["state"] == "running":
+        return jsonify({"error": "Kometa is already running; wait for it to finish."}), 409
+    try:
+        started = kometa_status.start_run(mode, value)
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"error": f"Could not start Kometa: {exc}"}), 502
+    return jsonify({"ok": True, "command": started})
+
+
 # ---- Settings ----
 
 @app.route("/settings")

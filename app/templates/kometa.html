@@ -1,0 +1,260 @@
+{% extends "base.html" %}
+{% block title %}Kometa{% endblock %}
+{% block topbar_title %}<span class="cur">Kometa</span>{% endblock %}
+{% block actions %}
+  <span id="stateBadge"></span>
+  <button class="btn outline sm" id="runCollecta" title="Run only the collections Collecta published">{{ icon('play', 14) }}<span class="hide-sm">Run Collecta collections</span></button>
+  <button class="btn sm" id="runLibrary">{{ icon('zap', 14) }}<span class="hide-sm">Run library</span></button>
+{% endblock %}
+{% block style %}
+<style>
+  .k-grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:20px; align-items:start; }
+  .k-grid .card + .card { margin-top:0; }
+  .k-col { display:flex; flex-direction:column; gap:20px; min-width:0; }
+  @media (max-width: 1250px) { .k-grid { grid-template-columns:1fr; } }
+  .stats { display:grid; grid-template-columns:repeat(4, 1fr); gap:10px; }
+  .stat { background:var(--muted); border-radius:10px; padding:10px 12px; min-width:0; }
+  .stat .k { font-size:12px; color:var(--muted-foreground); }
+  .stat .v { font-size:16px; font-weight:600; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .problems { margin-top:14px; display:flex; flex-direction:column; gap:6px; }
+  .problem { font-size:12.5px; padding:8px 10px; border-radius:8px; overflow-wrap:anywhere; }
+  .problem.err { background:color-mix(in srgb, var(--destructive) 10%, transparent); color:var(--destructive); }
+  .problem.warn { background:color-mix(in srgb, var(--warning) 12%, transparent); color:var(--warning); }
+  details.warns summary { cursor:pointer; font-size:12.5px; color:var(--muted-foreground); margin-top:10px; }
+  details.warns .problem { margin-top:6px; }
+  .delta { font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .delta .p { color:var(--success); } .delta .m { color:var(--destructive); }
+  tr.sel td { background:color-mix(in srgb, var(--info) 8%, transparent); }
+  tr.clickable { cursor:pointer; }
+  .log-tools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .log-tools .grow { flex:1; }
+  .logbox { margin:0; background:var(--muted); border-radius:10px; padding:10px 12px; max-height:520px; overflow:auto;
+    font:12px/1.55 var(--font-mono); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .logbox .l-WARNING { color:var(--warning); } .logbox .l-ERROR, .logbox .l-CRITICAL { color:var(--destructive); }
+  .logbox .l-DEBUG { opacity:.6; } .logbox .ts { color:var(--muted-foreground); }
+  .coll-actions { opacity:.55; } tr:hover .coll-actions { opacity:1; }
+  .card-body.scroll { max-height:560px; overflow:auto; }
+  /* The name column takes the leftover width and truncates inside it, so tables never overflow. */
+  td.fill { width:100%; max-width:0; }
+  td.fill .cell-main, td.fill .cell-sub { max-width:none; }
+  #summary td.res { max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .more-row td { text-align:center; padding:6px; }
+  @media (max-width: 1400px) { .hide-md { display:none; } }
+</style>
+{% endblock %}
+{% block content %}
+<div class="page">
+  <div class="alert destructive" id="errBox" hidden>{{ icon('alert') }}<div id="errText"></div></div>
+  <div class="k-grid">
+    <div class="k-col">
+      <div class="card">
+        <div class="card-header" style="align-items:center">
+          <div class="grow"><h2 class="card-title" id="runTitle">Latest run</h2><p class="card-desc" id="runDesc"></p></div>
+          <span id="runState"></span>
+        </div>
+        <div class="card-body">
+          <div class="stats">
+            <div class="stat"><div class="k">Started</div><div class="v" id="sStart">—</div></div>
+            <div class="stat"><div class="k">Duration</div><div class="v" id="sTime">—</div></div>
+            <div class="stat"><div class="k">Collections</div><div class="v" id="sCols">—</div></div>
+            <div class="stat"><div class="k">Items added / removed</div><div class="v delta" id="sDelta">—</div></div>
+          </div>
+          <div class="problems" id="problems"></div>
+        </div>
+        <div class="card-body flush" id="sumWrap" hidden>
+          <div class="table-wrap"><table class="table">
+            <thead><tr><th>Collection</th><th class="num">Added</th><th class="num">Kept</th><th class="num">Removed</th><th class="hide-sm">Result</th></tr></thead>
+            <tbody id="summary"></tbody>
+          </table></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="align-items:center">
+          <div class="grow"><h2 class="card-title">Log</h2><p class="card-desc" id="logDesc"></p></div>
+          <div class="log-tools">
+            <div class="seg" id="logLevel"><button data-l="" class="on">All</button><button data-l="problems">Warnings &amp; errors</button></div>
+          </div>
+        </div>
+        <div class="card-body"><pre class="logbox" id="log">Loading…</pre></div>
+      </div>
+    </div>
+
+    <div class="k-col">
+      <div class="card">
+        <div class="card-header"><div class="grow"><h2 class="card-title">Run history</h2><p class="card-desc">From Kometa's logs; click a run to see its results.</p></div></div>
+        <div class="card-body flush"><div class="table-wrap"><table class="table">
+          <thead><tr><th>Started</th><th>Run</th><th class="num hide-sm hide-md">Time</th><th class="num">Changes</th><th>Result</th></tr></thead>
+          <tbody id="history"><tr><td colspan="5" class="empty">Loading…</td></tr></tbody>
+        </table></div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="align-items:center">
+          <div class="grow"><h2 class="card-title">Collections in Plex</h2><p class="card-desc" id="collDesc"></p></div>
+          <div class="input-icon" style="width:200px">{{ icon('search', 14) }}<input class="input" id="collFilter" placeholder="Filter…" style="height:32px"></div>
+        </div>
+        <div class="card-body flush scroll"><div class="table-wrap"><table class="table">
+          <thead><tr><th>Collection</th><th class="num">Items</th><th class="hide-sm">Updated</th><th></th></tr></thead>
+          <tbody id="colls"><tr><td colspan="4" class="empty">Loading…</td></tr></tbody>
+        </table></div></div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const $ = (id) => document.getElementById(id);
+  function esc(s){ const d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML; }
+  let STATUS = null, SELECTED = 'meta', LEVEL = '', COLLS = null, timer = null, SHOW_ALL = false;
+
+  function ago(ts) {
+    if (!ts) return '';
+    const sec = (Date.now() - new Date(ts.replace(' ', 'T'))) / 1000;
+    if (sec < 60) return 'just now';
+    if (sec < 3600) return Math.round(sec / 60) + ' min ago';
+    if (sec < 86400) return Math.round(sec / 3600) + ' h ago';
+    return Math.round(sec / 86400) + ' d ago';
+  }
+  function dur(rt) { if (!rt) return ''; const [h, m, s] = rt.split(':').map(Number); return h ? h + 'h ' + m + 'm' : m ? m + 'm ' + s + 's' : s + 's'; }
+  function resultBadge(r) {
+    if (r.state === 'running') return '<span class="badge info"><span class="dot running"></span>Running</span>';
+    if (r.state === 'interrupted') return '<span class="badge warning">Interrupted</span>';
+    if (r.errors) return '<span class="badge destructive">' + r.errors + ' error' + (r.errors > 1 ? 's' : '') + '</span>';
+    return '<span class="badge success">OK</span>';
+  }
+
+  async function loadStatus() {
+    clearTimeout(timer);
+    try {
+      const r = await fetch('/api/kometa/status'); const d = await r.json();
+      if (!r.ok) throw new Error(d.error || 'Failed');
+      STATUS = d; $('errBox').hidden = true;
+      renderState(); renderHistory();
+      await loadRun(SELECTED, true);
+    } catch (e) { $('errText').textContent = 'Could not read Kometa status: ' + e.message; $('errBox').hidden = false; }
+    timer = setTimeout(loadStatus, STATUS && STATUS.running ? 4000 : 30000);
+  }
+
+  function renderState() {
+    const s = STATUS;
+    let html;
+    if (s.container_error) html = '<span class="badge destructive" title="' + esc(s.container_error) + '">Container unreachable</span>';
+    else if (s.running) html = '<span class="badge info"><span class="dot running"></span>' +
+      (s.processes[0] ? 'Running · ' + Math.round(s.processes[0].elapsed / 60) + ' min' : 'Running') + '</span>';
+    else html = '<span class="badge success"><span class="dot ok"></span>Idle</span>';
+    $('stateBadge').innerHTML = html;
+    $('runLibrary').disabled = $('runCollecta').disabled = !!s.running || !!s.container_error;
+    $('runLibrary').title = 'Runs every collection, overlay and operation for the ' + s.library + ' library (takes minutes)';
+  }
+
+  function renderHistory() {
+    const rows = STATUS.runs || [];
+    $('history').innerHTML = rows.length ? rows.map(r =>
+      '<tr class="clickable' + (r.id === SELECTED ? ' sel' : '') + '" data-id="' + r.id + '">' +
+        '<td class="shrink" title="' + esc(r.started) + '">' + esc(ago(r.started)) + '</td>' +
+        '<td class="fill"><span class="cell-main" title="' + esc(r.command) + '">' + esc(r.label) + '</span></td>' +
+        '<td class="num shrink hide-sm hide-md muted">' + esc(dur(r.run_time)) + '</td>' +
+        '<td class="num shrink delta">' + (r.changes ? r.changes : '<span class="muted">0</span>') + '</td>' +
+        '<td class="shrink">' + resultBadge(r) + (r.warnings ? ' <span class="badge warning" title="Warnings">' + r.warnings + '</span>' : '') + '</td></tr>').join('')
+      : '<tr><td colspan="5" class="empty">No Kometa logs found.</td></tr>';
+    $('history').querySelectorAll('tr[data-id]').forEach(tr => tr.onclick = () => { SELECTED = tr.dataset.id; SHOW_ALL = false; loadLog.done = false; renderHistory(); loadRun(SELECTED); });
+  }
+
+  async function loadRun(id, quiet) {
+    const r = await fetch('/api/kometa/runs/' + id); if (!r.ok) { if (!quiet) toast('Run not found.', 'error'); return; }
+    const d = await r.json();
+    $('runTitle').textContent = id === 'meta' ? 'Latest run' : 'Run from ' + d.started.slice(0, 16);
+    $('runDesc').textContent = d.label + (d.command && d.kind !== 'scheduled' ? '' : '');
+    $('runDesc').title = d.command;
+    $('runState').innerHTML = resultBadge(d);
+    $('sStart').textContent = ago(d.started); $('sStart').title = d.started;
+    $('sTime').textContent = dur(d.run_time) || (d.state === 'running' ? 'running…' : '—');
+    $('sCols').textContent = d.collections;
+    const add = d.collection_summary.reduce((a, c) => a + c.added, 0), rem = d.collection_summary.reduce((a, c) => a + c.removed, 0);
+    $('sDelta').innerHTML = '<span class="p">+' + add + '</span> / <span class="m">−' + rem + '</span>';
+    $('problems').innerHTML = d.error_messages.map(m => '<div class="problem err">' + esc(m) + '</div>').join('') +
+      (d.warning_summary.length ? '<details class="warns"><summary>' + d.warnings + ' warning' + (d.warnings > 1 ? 's' : '') + ' (mostly config defaults)</summary>' +
+        d.warning_summary.map(w => '<div class="problem warn">' + (w.count > 1 ? w.count + '× ' : '') + esc(w.message) + '</div>').join('') + '</details>' : '');
+    // Changed collections first; unchanged ones are noise on full runs.
+    const cols = d.collection_summary.slice().sort((a, b) => (b.added + b.removed) - (a.added + a.removed));
+    $('sumWrap').hidden = !cols.length;
+    const rows = cols.map(c => '<tr><td class="fill"><span class="cell-main" title="' + esc(c.title) + '">' + esc(c.title) + '</span>' +
+      (c.library !== 'Films' ? '<span class="cell-sub">' + esc(c.library) + '</span>' : '') + '</td>' +
+      '<td class="num shrink delta">' + (c.added ? '<span class="p">+' + c.added + '</span>' : '<span class="muted">0</span>') + '</td>' +
+      '<td class="num shrink muted">' + c.unchanged + '</td>' +
+      '<td class="num shrink delta">' + (c.removed ? '<span class="m">−' + c.removed + '</span>' : '<span class="muted">0</span>') + '</td>' +
+      '<td class="hide-sm muted res" title="' + esc(c.status) + '">' + esc(c.status) + '</td></tr>');
+    // Full runs list every collection; show the changed ones and fold the rest.
+    const changed = cols.filter(c => c.added || c.removed).length;
+    const fold = cols.length > 8 && !SHOW_ALL ? Math.max(changed, 5) : cols.length;
+    $('summary').innerHTML = rows.slice(0, fold).join('') + (fold < cols.length
+      ? '<tr class="more-row"><td colspan="5"><button class="btn ghost xs" id="showAllCols">Show ' + (cols.length - fold) + ' unchanged</button></td></tr>' : '');
+    const more = $('showAllCols'); if (more) more.onclick = () => { SHOW_ALL = true; loadRun(SELECTED, true); };
+    await loadLog();
+  }
+
+  async function loadLog() {
+    const box = $('log');
+    const stick = box.scrollTop + box.clientHeight >= box.scrollHeight - 30;
+    const d = await (await fetch('/api/kometa/runs/' + SELECTED + '/log?lines=600&level=' + LEVEL)).json();
+    $('logDesc').textContent = SELECTED + '.log · ' + (d.total > d.lines.length ? 'last ' + d.lines.length + ' of ' + d.total : d.total) + ' lines';
+    box.innerHTML = d.lines.length ? d.lines.map(l => '<span class="l-' + l.level + '"><span class="ts">' + l.ts + '</span> ' + esc(l.msg) + '</span>').join('\n')
+      : '<span class="muted">Nothing to show.</span>';
+    if (stick || !loadLog.done) box.scrollTop = box.scrollHeight;
+    loadLog.done = true;
+  }
+  $('logLevel').querySelectorAll('button').forEach(b => b.onclick = () => {
+    LEVEL = b.dataset.l; $('logLevel').querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b)); loadLog.done = false; loadLog();
+  });
+
+  async function loadCollections() {
+    try {
+      const r = await fetch('/api/kometa/collections'); const d = await r.json();
+      if (!r.ok) throw new Error(d.error);
+      COLLS = d; renderCollections();
+    } catch (e) { $('colls').innerHTML = '<tr><td colspan="4" class="empty">' + esc(e.message) + '</td></tr>'; }
+  }
+  function renderCollections() {
+    const q = $('collFilter').value.trim().toLowerCase();
+    const items = COLLS.collections.filter(c => !q || c.title.toLowerCase().includes(q))
+      .sort((a, b) => (!!b.collecta - !!a.collecta) || a.title.localeCompare(b.title));
+    const ours = COLLS.collections.filter(c => c.collecta).length;
+    $('collDesc').textContent = COLLS.collections.length + ' in ' + COLLS.library + ' · ' + ours + ' from Collecta' +
+      (COLLS.missing.length ? ' · ' + COLLS.missing.length + ' published but not in Plex yet' : '');
+    const row = (title, count, updated, col, missing) => '<tr><td class="fill"><span class="cell-main" title="' + esc(title) + '">' +
+        (col ? '<a href="/job/' + esc(col.job_id) + '">' + esc(title) + '</a>' : esc(title)) + '</span>' +
+        (col ? '<span class="cell-sub">Collecta' + (missing ? ' · not in Plex yet — run it' : '') + '</span>' : '') + '</td>' +
+      '<td class="num shrink">' + (missing ? '<span class="muted">—</span>' : count) + '</td>' +
+      '<td class="shrink hide-sm muted" title="' + esc(updated) + '">' + esc(updated ? ago(updated) : '') + '</td>' +
+      '<td class="shrink"><div class="row-actions coll-actions"><button class="btn ghost xs" data-run="' + esc(title) + '"' +
+        (STATUS && STATUS.running ? ' disabled' : '') + '>' + ICON('play', 12) + 'Run</button></div></td></tr>';
+    $('colls').innerHTML = COLLS.missing.filter(m => !q || m.title.toLowerCase().includes(q)).map(m => row(m.title, 0, '', m, true)).join('') +
+      items.map(c => row(c.title, c.count, c.updated, c.collecta, false)).join('') ||
+      '<tr><td colspan="4" class="empty">No collections.</td></tr>';
+    $('colls').querySelectorAll('[data-run]').forEach(b => b.onclick = () => start('collection', b.dataset.run, b));
+  }
+  $('collFilter').addEventListener('input', () => COLLS && renderCollections());
+
+  async function start(mode, value, btn) {
+    if (mode === 'library' && !confirm('Run Kometa for the whole ' + STATUS.library + ' library? This takes several minutes.')) return;
+    if (btn) btn.disabled = true;
+    try {
+      const r = await fetch('/api/kometa/run', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ mode, value }) });
+      const d = await r.json();
+      if (!r.ok) { toast(d.error || 'Failed.', 'error'); if (btn) btn.disabled = false; return; }
+      toast('Kometa started: ' + d.command);
+      SELECTED = 'meta';
+      // Kometa needs a moment to rotate its log and start the new one.
+      setTimeout(loadStatus, 2500);
+    } catch (e) { toast('Request failed.', 'error'); if (btn) btn.disabled = false; }
+  }
+  $('runLibrary').onclick = (e) => start('library', '', e.currentTarget);
+  $('runCollecta').onclick = (e) => start('collecta', '', e.currentTarget);
+
+  loadStatus();
+  loadCollections();
+</script>
+{% endblock %}

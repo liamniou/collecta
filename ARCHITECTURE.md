@@ -229,6 +229,19 @@ on save; env values (Vaultwarden via doco-cd) remain the defaults and **Reset** 
 Secrets are write-only (only "…last4" is returned). Each group has a **Test** button that uses the
 saved values. The page holds credentials, so keep the app behind Cloudflare Access.
 
+## 6b3. Kometa page
+
+`/kometa` (`app/kometa_status.py`) shows Kometa's activity without a Kometa UI: run history parsed
+from Kometa's own per-run logs (`logs/meta.log`, rotated `meta-N.log`: command, start/duration,
+per-collection +/=/- summary, errors, warning summary), a filtered log tail, and the Films
+library's Plex collections (Collecta's marked and linked; published-but-missing ones listed).
+Running state = a `kometa.py --run` process in the container (`docker top`) or an unfinished
+`meta.log` written to in the last 30 min. Buttons start detached runs via `docker exec` with an
+argument list (no shell): whole library (`--run-libraries`), all published Collecta files
+(`--run-files a|b`), or one collection (`--run-collections`, names validated against Plex/Collecta).
+Refused while a run is in progress. API: `GET /api/kometa/status|collections`,
+`GET /api/kometa/runs/<id>[/log]`, `POST /api/kometa/run {mode, value}`.
+
 ## 6c. Monitoring
 
 `GET /metrics` (Prometheus format), scraped by Alloy (`job="collecta"`, `192.168.0.237:5053`).
