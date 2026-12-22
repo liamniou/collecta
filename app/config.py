@@ -8,7 +8,7 @@ def _clean(value: str | None) -> str:
 
 LLM_BASE_URL = _clean(os.getenv("LLM_BASE_URL", "http://192.168.0.237:4141/v1"))
 LLM_API_KEY = _clean(os.getenv("LLM_API_KEY", "dummy"))
-LLM_MODEL = _clean(os.getenv("LLM_MODEL", "gemini-3.8-flash"))
+LLM_MODEL = _clean(os.getenv("LLM_MODEL", "claude-haiku-5.5"))
 
 TMDB_API_KEY = _clean(os.getenv("TMDB_API_KEY"))
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"

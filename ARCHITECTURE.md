@@ -263,7 +263,7 @@ services:
 ## 10. Resolved decisions (built)
 1. **Networking**: host LAN IP `192.168.0.237` for copilot-api (`:4141`), radarr (`:7878`),
    whisper-asr (`:9000`). No shared docker network needed.
-2. **LLM model**: `gemini-3.8-flash` via copilot-api (multimodal; `gemini-3.7-flash` was retired by the proxy).
+2. **LLM model**: `claude-haiku-5.5` via copilot-api (multimodal; the `gemini-3.x-flash` models were retired by the proxy).
 3. **PunchPlay OAuth**: device-code flow (UI shows code + verification URL, polls for token).
 4. **STT**: reuse local whisper-asr (`onerahmet/openai-whisper-asr-webservice`, `POST /asr`).
 5. **Radarr**: quality profile `2160p Balanced` (resolved by name), root `/media/Movies`,

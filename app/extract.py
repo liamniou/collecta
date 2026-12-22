@@ -53,7 +53,7 @@ def extract_titles(source_text: str, image_paths: list[str], list_mode: bool = F
             results.extend(_extract_list_chunk(chunk))
         return _dedupe(results)
 
-    # The model caps images per request (gemini flash = 10), so batch them.
+    # Models cap the number of images per request, so batch them.
     batch = 6
     if not image_paths:
         results = _extract_once(source_text, [])
@@ -110,7 +110,8 @@ def _extract_list_chunk(text: str) -> list[dict]:
     except Exception as exc:  # noqa: BLE001
         LLM_REQUESTS.labels("extract_list", "error").inc()
         print(f"[extract] list extraction failed: {exc}")
-        raw = "{}"
+        # An empty result would be reported as a broken page, or hide missing rows.
+        raise
     return _parse(raw)
 
 
@@ -166,7 +167,7 @@ def _fallback_text_only(source_text: str) -> str:
     except Exception as exc:  # noqa: BLE001
         LLM_REQUESTS.labels("extract_fallback", "error").inc()
         print(f"[extract] fallback failed: {exc}")
-        return "{}"
+        raise
 
 
 def _parse(raw: str) -> list[dict]:
