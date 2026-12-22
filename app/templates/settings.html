@@ -1,0 +1,193 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block topbar_title %}<span class="cur">Settings</span>{% endblock %}
+{% block actions %}
+  <span class="muted" id="saveMsg"></span>
+  <button class="btn sm" id="saveBtn" disabled>{{ icon('check', 15) }}Save changes</button>
+{% endblock %}
+{% block style %}
+<style>
+  .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:20px; align-items:start; }
+  .grid2 .card + .card { margin-top:0; }
+  .set-row { display:grid; grid-template-columns:190px minmax(0,1fr); gap:6px 16px; align-items:start; padding:10px 0;
+    border-top:1px solid var(--border); }
+  .set-row:first-child { border-top:0; padding-top:0; }
+  .set-row .lbl { font-size:13.5px; font-weight:500; padding-top:8px; }
+  .set-row .lbl small { display:block; font-weight:400; color:var(--muted-foreground); font-size:12px; margin-top:2px; }
+  .set-row .ctl { display:flex; flex-direction:column; gap:5px; min-width:0; }
+  .set-row .meta { display:flex; gap:8px; align-items:center; font-size:12px; color:var(--muted-foreground); min-height:18px; }
+  .set-row .meta .reset { border:0; background:none; color:var(--muted-foreground); font:inherit; padding:0; cursor:pointer;
+    text-decoration:underline; text-underline-offset:2px; }
+  .set-row .meta .reset:hover { color:var(--foreground); }
+  .set-row.dirty .lbl::after { content:" •"; color:var(--warning); }
+  .set-row textarea { min-height:96px; font-family:var(--font-mono); font-size:12.5px; }
+  .set-row .check { padding-top:8px; }
+  .targets-ctl { display:flex; gap:16px; flex-wrap:wrap; padding-top:8px; }
+  .test-row { display:flex; gap:10px; align-items:center; margin-top:14px; padding-top:14px; border-top:1px solid var(--border); }
+  .test-row .res { font-size:12.5px; min-width:0; }
+  .test-row .res.ok { color:var(--success); } .test-row .res.bad { color:var(--destructive); }
+  .preview { margin:0; white-space:pre; font:12px/1.55 var(--font-mono); background:var(--muted); border-radius:10px;
+    padding:10px 12px; overflow:auto; }
+  @media (max-width: 700px) { .set-row { grid-template-columns:1fr; } .set-row .lbl { padding-top:0; } .grid2 { grid-template-columns:1fr; } }
+</style>
+{% endblock %}
+{% block content %}
+<div class="page">
+  <div class="page-head">
+    <h1>Settings</h1>
+    <p>Saved values override the container's environment (Vaultwarden). <b>Reset</b> goes back to the environment value.
+      API keys are never shown again after saving.</p>
+  </div>
+  <div class="grid2" id="groups"><div class="card"><div class="card-body muted">Loading…</div></div></div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  const $ = (id) => document.getElementById(id);
+  function esc(s){ const d=document.createElement('div'); d.textContent=s==null?'':String(s); return d.innerHTML; }
+  const GROUPS = {
+    ai:      { title:'AI model', desc:'Extracts titles from posts and names lists.', test:'Test model' },
+    tmdb:    { title:'TMDB', desc:'Matching posters and creating TMDB lists.', test:'Test API key' },
+    radarr:  { title:'Radarr', desc:'Instance that imports the TMDB lists.', test:'Test connection' },
+    kometa:  { title:'Kometa collection template', desc:'Applied to every collection file Collecta writes.', test:'Check config' },
+    publish: { title:'Publish all', desc:'What the Publish all button on a list runs, in this order.' },
+  };
+  const TARGET_LABEL = { tmdb:'TMDB list', radarr:'Radarr import list', kometa:'Kometa collection' };
+  let DATA = null, CHANGES = {};
+
+  function control(f) {
+    const id = 'f_' + f.name;
+    if (f.kind === 'bool') return '<label class="check"><input type="checkbox" id="' + id + '"' + (f.value ? ' checked' : '') + '><span>Enabled</span></label>';
+    if (f.kind === 'choice') return '<select id="' + id + '">' + Object.entries(f.choices).map(([k, v]) =>
+      '<option value="' + esc(k) + '"' + (k === f.value ? ' selected' : '') + '>' + esc(v) + '</option>').join('') + '</select>';
+    if (f.kind === 'yaml') return '<textarea class="input" id="' + id + '" spellcheck="false" placeholder="template: {name: pin}">' + esc(f.value) + '</textarea>';
+    if (f.kind === 'targets') return '<div class="targets-ctl" id="' + id + '">' + ['tmdb', 'radarr', 'kometa'].map(t =>
+      '<label class="check"><input type="checkbox" value="' + t + '"' + (f.value.includes(t) ? ' checked' : '') + '><span>' + TARGET_LABEL[t] + '</span></label>').join('') + '</div>';
+    if (f.kind === 'secret') return '<input class="input" type="password" autocomplete="new-password" id="' + id + '" placeholder="' +
+      (f.is_set ? 'Saved (' + esc(f.hint) + ') — type to replace' : 'Not set') + '">';
+    const list = f.name === 'LLM_MODEL' ? ' list="dl_models"' : f.name === 'RADARR_QUALITY_PROFILE' ? ' list="dl_profiles"' :
+      f.name === 'RADARR_ROOT_FOLDER' ? ' list="dl_folders"' : '';
+    return '<input class="input" type="text" id="' + id + '" value="' + esc(f.value) + '"' + list + '>';
+  }
+
+  function readValue(f) {
+    const el = $('f_' + f.name);
+    if (f.kind === 'bool') return el.checked;
+    if (f.kind === 'targets') return [...el.querySelectorAll('input:checked')].map(x => x.value);
+    return el.value;
+  }
+
+  function render() {
+    const byGroup = {};
+    DATA.fields.forEach(f => (byGroup[f.group] = byGroup[f.group] || []).push(f));
+    $('groups').innerHTML = Object.entries(GROUPS).map(([g, meta]) => {
+      const rows = (byGroup[g] || []).map(f =>
+        '<div class="set-row" id="row_' + f.name + '"><div class="lbl">' + esc(f.label) + (f.help ? '<small>' + esc(f.help) + '</small>' : '') + '</div>' +
+        '<div class="ctl">' + control(f) + '<div class="meta">' +
+          (f.overridden ? '<span class="badge info">Saved here</span><button class="reset" data-reset="' + f.name + '">Reset to ' +
+            (f.kind === 'secret' ? 'environment value' : 'default') + '</button>' : (f.kind === 'secret' ? '' : '<span>From environment / default</span>')) +
+        '</div></div></div>').join('');
+      const extra = g === 'tmdb' ? '<div class="set-row"><div class="lbl">Account<small>Needed to create and edit lists.</small></div><div class="ctl" style="padding-top:6px">' +
+          (DATA.tmdb.authed ? '<div><span class="badge success"><span class="dot ok"></span>Connected</span> <button class="btn ghost xs" id="tmdbDisconnect">Disconnect</button></div>'
+                            : '<div><span class="badge destructive"><span class="dot error"></span>Not connected</span> <span class="muted">Connect from any list’s Publish panel.</span></div>') + '</div></div>'
+        : g === 'kometa' ? '<div class="set-row"><div class="lbl">Preview<small>Config dir: <code>' + esc(DATA.kometa_config_dir) + '</code></small></div><div class="ctl"><pre class="preview" id="kometaPreview"></pre></div></div>' : '';
+      return '<div class="card"><div class="card-header"><div class="grow"><h2 class="card-title">' + meta.title + '</h2><p class="card-desc">' + meta.desc + '</p></div></div>' +
+        '<div class="card-body">' + rows + extra +
+        (meta.test ? '<div class="test-row"><button class="btn outline sm" data-test="' + g + '">' + ICON('zap', 14) + meta.test + '</button><span class="res" id="test_' + g + '"></span></div>' : '') +
+        '</div></div>';
+    }).join('') + '<datalist id="dl_models"></datalist><datalist id="dl_profiles"></datalist><datalist id="dl_folders"></datalist>';
+
+    DATA.fields.forEach(f => {
+      const el = $('f_' + f.name);
+      const onChange = () => {
+        const v = readValue(f);
+        const same = f.kind === 'secret' ? v === '' : JSON.stringify(v) === JSON.stringify(f.value);
+        if (same) delete CHANGES[f.name]; else CHANGES[f.name] = v;
+        $('row_' + f.name).classList.toggle('dirty', !same);
+        updateSave(); preview();
+      };
+      el.addEventListener('input', onChange); el.addEventListener('change', onChange);
+    });
+    document.querySelectorAll('[data-reset]').forEach(b => b.onclick = () => resetField(b.dataset.reset));
+    document.querySelectorAll('[data-test]').forEach(b => b.onclick = () => runTest(b.dataset.test, b));
+    const dc = $('tmdbDisconnect');
+    if (dc) dc.onclick = async () => {
+      if (!confirm('Disconnect the TMDB account? Creating or syncing lists will need a new connection.')) return;
+      await fetch('/api/tmdb/disconnect', { method:'POST' }); load();
+    };
+    preview();
+  }
+
+  function val(name) {
+    if (name in CHANGES) return CHANGES[name];
+    return DATA.fields.find(f => f.name === name).value;
+  }
+  function preview() {
+    const el = $('kometaPreview'); if (!el) return;
+    const extra = (val('KOMETA_EXTRA_YAML') || '').trim().split('\n').filter(Boolean).map(l => '    ' + l).join('\n');
+    el.textContent = 'collections:\n  "My list":\n    tmdb_list: 1234567\n' + (extra ? extra + '\n' : '') +
+      '    collection_order: <per list, default ' + val('DEFAULT_KOMETA_ORDER') + '>\n    sync_mode: ' + val('KOMETA_SYNC_MODE') +
+      '\n    visible_home: ' + val('KOMETA_VISIBLE_HOME') + '\n    visible_shared: ' + val('KOMETA_VISIBLE_SHARED') +
+      '\n    visible_library: ' + val('KOMETA_VISIBLE_LIBRARY');
+  }
+
+  function updateSave() {
+    const n = Object.keys(CHANGES).length;
+    $('saveBtn').disabled = !n;
+    $('saveMsg').textContent = n ? n + ' unsaved change' + (n > 1 ? 's' : '') : '';
+  }
+
+  // Reset one field without saving other pending edits; keep those edits in the form.
+  async function resetField(name) {
+    const r = await fetch('/api/settings', { method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({ values: {}, reset: [name] }) });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Reset failed.', 'error'); return; }
+    const pending = CHANGES; delete pending[name];
+    DATA = d; render();
+    Object.entries(pending).forEach(([k, v]) => {
+      const f = DATA.fields.find(x => x.name === k), el = $('f_' + k);
+      if (f.kind === 'bool') el.checked = v;
+      else if (f.kind === 'targets') el.querySelectorAll('input').forEach(i => i.checked = v.includes(i.value));
+      else el.value = v;
+      el.dispatchEvent(new Event('change'));
+    });
+    toast('Reset to default.');
+  }
+
+  async function save() {
+    $('saveBtn').disabled = true; $('saveMsg').textContent = 'Saving…';
+    try {
+      const r = await fetch('/api/settings', { method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ values: CHANGES }) });
+      const d = await r.json();
+      if (!r.ok) { $('saveMsg').textContent = ''; toast(d.error || 'Save failed.', 'error'); updateSave(); return; }
+      DATA = d; CHANGES = {};
+      render(); updateSave(); toast('Settings saved.');
+    } catch (e) { toast('Request failed.', 'error'); updateSave(); }
+  }
+  $('saveBtn').onclick = save;
+
+  async function runTest(group, btn) {
+    if (Object.keys(CHANGES).length && !confirm('Tests use saved settings. Save your changes first?')) return;
+    if (Object.keys(CHANGES).length) await save();
+    const res = $('test_' + group);
+    btn.disabled = true; res.className = 'res'; res.innerHTML = '<span class="spinner" style="vertical-align:middle"></span> Testing…';
+    try {
+      const d = await (await fetch('/api/settings/test/' + group, { method:'POST' })).json();
+      res.className = 'res ' + (d.ok ? 'ok' : 'bad'); res.textContent = d.detail || d.error || '';
+      const fill = (id, items) => { if (items && items.length) $(id).innerHTML = items.map(x => '<option value="' + esc(x) + '">').join(''); };
+      fill('dl_models', d.models); fill('dl_profiles', d.profiles); fill('dl_folders', d.folders);
+    } catch (e) { res.className = 'res bad'; res.textContent = 'Request failed.'; }
+    btn.disabled = false;
+  }
+
+  async function load() {
+    DATA = await (await fetch('/api/settings')).json();
+    CHANGES = {}; render(); updateSave();
+  }
+  window.addEventListener('beforeunload', (e) => { if (Object.keys(CHANGES).length) { e.preventDefault(); e.returnValue = ''; } });
+  load();
+</script>
+{% endblock %}

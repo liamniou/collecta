@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from flask import Flask, Response, jsonify, render_template, request
 from flask_cors import CORS
 
-from . import config, content_kb, extract, ingest, metrics, models, tmdb
+from . import config, content_kb, extract, ingest, metrics, models, settings, tmdb
 from .models import (
     APPROVED, AWAITING_APPROVAL, DONE, EXTRACTING, INGESTING, MATCHING, REJECTED,
     REVIEW, Job, JobSource, Match, Publish, Schedule, get_session,
@@ -100,7 +100,7 @@ def _process_job(job_id: str) -> None:
 
 
 def _parse_into_job(job_id: str, fresh: bool, auto_approve: bool, kind: str,
-                    source: tuple[str, str] | None = None) -> tuple[int, int, int]:
+                    source: tuple[str, str, int] | None = None) -> tuple[int, int, int]:
     try:
         result = _parse_into_job_inner(job_id, fresh, auto_approve, kind, source)
     except Exception:
@@ -110,17 +110,17 @@ def _parse_into_job(job_id: str, fresh: bool, auto_approve: bool, kind: str,
 
 
 def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: str,
-                          source: tuple[str, str] | None = None) -> tuple[int, int, int]:
+                          source: tuple[str, str, int] | None = None) -> tuple[int, int, int]:
     """Ingest → extract → match, merging only titles not seen in earlier runs of this job.
 
     `fresh` jobs show stage progress and end in review; re-runs of an existing job stay
     silent so the review page keeps working while a scheduled parse is in progress.
-    `source` = (url, content_type) parses another source into this list instead of its own.
+    `source` = (url, content_type, job_source_id) parses another source into this list.
     Returns (new matches, new approved matches, titles extracted from the source).
     """
     with get_session() as session:
         job = session.get(Job, job_id)
-        url, content_type = source or (job.source_url, job.content_type or "auto")
+        url, content_type, source_id = source or (job.source_url, job.content_type or "auto", None)
 
     def stage(status: str, text: str) -> None:
         if fresh:
@@ -134,10 +134,12 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
     with metrics.stage_timer("ingest"):
         ingested = ingest.ingest(url, work_dir, content_type)
 
-    if not source:
-        with get_session() as session:
-            job = session.get(Job, job_id)
-            job.source_text = ingested["source_text"]
+    with get_session() as session:
+        # Kept so each match can show the line it was found in.
+        if source:
+            session.get(JobSource, source_id).source_text = ingested["source_text"]
+        else:
+            session.get(Job, job_id).source_text = ingested["source_text"]
 
     stage(EXTRACTING, prefix + "Finding movie titles")
     with metrics.stage_timer("extract"):
@@ -162,9 +164,14 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
             if raw_key in seen_raw:
                 continue
             seen_raw.add(raw_key)
+            evidence = extract.locate_evidence(
+                ingested["source_text"], cand["title"], cand.get("evidence", ""))
+            if not evidence and ingested["image_paths"]:
+                evidence = "Seen in an image of the post (not in its text)."
+            origin = {"raw_title": cand["title"], "evidence": evidence, "source_id": source_id}
             session.add(models.Candidate(
                 job_id=job_id, raw_title=cand["title"],
-                year_hint=cand["year"], confidence=cand["confidence"],
+                year_hint=cand["year"], confidence=cand["confidence"], evidence=evidence,
             ))
             matched = tmdb.match(cand)
             if not matched:
@@ -175,7 +182,7 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
                 session.add(Match(
                     job_id=job_id, tmdb_id=None, title=cand["title"],
                     year=cand["year"], poster_path="", overview="", state=REVIEW,
-                    alternates_json="[]",
+                    alternates_json="[]", **origin,
                 ))
                 added += 1
                 metrics.TITLES.labels(kind, "unmatched").inc()
@@ -189,7 +196,7 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
                 job_id=job_id, tmdb_id=best["tmdb_id"], title=best["title"],
                 year=best["year"], poster_path=best["poster_path"],
                 overview=best["overview"], state=state,
-                alternates_json=models.json.dumps(matched["alternates"]),
+                alternates_json=models.json.dumps(matched["alternates"]), **origin,
             ))
             added += 1
             added_approved += state == APPROVED
@@ -221,7 +228,7 @@ def _run_import(source_id: int) -> None:
         job_id, url, content_type = src.job_id, src.url, src.content_type
     try:
         added, approved, extracted = _parse_into_job(
-            job_id, fresh=True, auto_approve=True, kind="import", source=(url, content_type))
+            job_id, fresh=True, auto_approve=True, kind="import", source=(url, content_type, source_id))
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
         _fail(job_id, traceback.format_exc(limit=3), what="import")
@@ -451,6 +458,19 @@ _TARGET_DONE = {"tmdb": "synced", "radarr": "list registered", "kometa": "collec
 _PUBLISHERS = {"tmdb": _do_publish_tmdb, "radarr": _do_publish_radarr, "kometa": _do_publish_kometa}
 
 
+def _publish_all(job_id: str, targets: list[str]) -> list[dict]:
+    """Run the publishers in order. Radarr reads the TMDB list, so it is skipped if TMDB failed."""
+    results = []
+    for target in targets:
+        if target == "radarr" and any(r["target"] == "tmdb" and r["status"] != "ok" for r in results):
+            results.append({"target": "radarr", "status": "skip",
+                            "detail": "Skipped: the TMDB list wasn't synced."})
+            continue
+        status, detail = _PUBLISHERS[target](job_id)
+        results.append({"target": target, "status": status, "detail": detail})
+    return results
+
+
 # ---------------------------------------------------------------- rename
 
 def _rename_list(job_id: str, new_name: str) -> dict:
@@ -533,7 +553,29 @@ def _publish_response(status: str, detail: str):
 
 # ---------------------------------------------------------------- serialization
 
+MANUAL_EVIDENCE = "__manual__"
+
+
+def _match_origin(job: Job, m: Match, sources: dict) -> dict:
+    """Where a match came from: extracted title, source line and which source."""
+    src = sources.get(m.source_id) if m.source_id else None
+    manual = m.evidence == MANUAL_EVIDENCE
+    evidence = "" if manual else (m.evidence or "")
+    if not evidence and not manual:
+        # Matches made before evidence was stored: look the title up in the saved text.
+        text = src.source_text if src else job.source_text
+        evidence = extract.locate_evidence(text or "", m.raw_title or m.title or "")
+    return {
+        "raw_title": m.raw_title or "",
+        "evidence": evidence,
+        "source_label": ("Pasted text" if src.content_type == "pasted_text" else src.url) if src else "",
+        "source_id": m.source_id,
+        "manual": manual,
+    }
+
+
 def _job_dict(session, job: Job) -> dict:
+    sources = {src.id: src for src in job.sources}
     return {
         "id": job.id,
         "source_url": job.source_url,
@@ -555,6 +597,7 @@ def _job_dict(session, job: Job) -> dict:
                 "poster_url": tmdb.poster_url(m.poster_path),
                 "overview": m.overview,
                 "state": m.state,
+                **_match_origin(job, m, sources),
                 "alternates": [
                     {**a, "poster_url": tmdb.poster_url(a.get("poster_path", ""))}
                     for a in m.alternates
@@ -609,7 +652,8 @@ def index():
 @app.route("/job/<job_id>")
 def job_page(job_id: str):
     return render_template("job.html", job_id=job_id, radarr_web_url=config.RADARR_WEB_URL,
-                           kometa_order_options=config.KOMETA_ORDER_OPTIONS)
+                           kometa_order_options=config.KOMETA_ORDER_OPTIONS,
+                           publish_all_targets=list(config.PUBLISH_ALL_TARGETS))
 
 
 @app.route("/api/content-types")
@@ -831,7 +875,7 @@ def update_matches(job_id: str):
             session.add(Match(
                 job_id=job_id, tmdb_id=add["tmdb_id"], title=add.get("title"),
                 year=add.get("year"), poster_path=add.get("poster_path", ""),
-                overview=add.get("overview", ""), state=APPROVED,
+                overview=add.get("overview", ""), state=APPROVED, evidence=MANUAL_EVIDENCE,
             ))
         session.flush()
         return jsonify(_job_dict(session, job))
@@ -885,6 +929,33 @@ def publish_radarr(job_id: str):
 @app.route("/api/jobs/<job_id>/kometa", methods=["POST"])
 def publish_kometa(job_id: str):
     return _publish_response(*_do_publish_kometa(job_id))
+
+
+@app.route("/api/jobs/<job_id>/publish-all", methods=["POST"])
+def publish_all(job_id: str):
+    with get_session() as session:
+        job = session.get(Job, job_id)
+        if not job:
+            return jsonify({"error": "not found"}), 404
+        if job.status in _ACTIVE_JOB:
+            return jsonify({"error": "Wait for parsing to finish."}), 409
+    targets = list(config.PUBLISH_ALL_TARGETS) or list(settings.TARGETS)
+    results = _publish_all(job_id, targets)
+    ok = all(r["status"] == "ok" for r in results)
+    return jsonify({"ok": ok, "results": results}), (200 if ok else 207)
+
+
+@app.route("/api/jobs/<job_id>/source")
+def job_source_text(job_id: str):
+    with get_session() as session:
+        job = session.get(Job, job_id)
+        if not job:
+            return jsonify({"error": "not found"}), 404
+        texts = [{"id": None, "label": "Pasted text" if job.content_type == "pasted_text" else job.source_url,
+                  "text": job.source_text or ""}]
+        texts += [{"id": src.id, "label": "Pasted text" if src.content_type == "pasted_text" else src.url,
+                   "text": src.source_text or ""} for src in sorted(job.sources, key=lambda x: x.id)]
+        return jsonify({"sources": texts})
 
 
 @app.route("/api/jobs/<job_id>/tmdb", methods=["POST"])
@@ -979,6 +1050,103 @@ def _apply_schedule_fields(s: Schedule, data: dict) -> str | None:
         if flag in data:
             setattr(s, flag, bool(data[flag]))
     return None
+
+
+# ---- Settings ----
+
+@app.route("/settings")
+def settings_page():
+    return render_template("settings.html")
+
+
+@app.route("/api/settings")
+def get_settings():
+    with get_session() as session:
+        data = settings.public(session)
+    data["tmdb"] = {"configured": tmdb_list.configured(), "authed": tmdb_list.is_authed()}
+    return jsonify(data)
+
+
+@app.route("/api/settings", methods=["POST"])
+def save_settings():
+    data = request.get_json(force=True) or {}
+    try:
+        with get_session() as session:
+            settings.save(session, data.get("values") or {}, data.get("reset") or [])
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    return get_settings()
+
+
+@app.route("/api/settings/test/<group>", methods=["POST"])
+def test_settings(group: str):
+    """Check a service with the *saved* settings; returns {ok, detail, ...extras}."""
+    try:
+        return jsonify({"ok": True, **_TESTS[group]()})
+    except KeyError:
+        return jsonify({"error": "unknown group"}), 404
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "detail": str(exc)[:300]})
+
+
+def _test_ai() -> dict:
+    resp = extract._llm().chat.completions.create(
+        model=config.LLM_MODEL, messages=[{"role": "user", "content": "Reply with the word OK."}],
+        max_tokens=5, temperature=0)
+    reply = ((resp.choices or [None])[0].message.content or "").strip() if resp.choices else ""
+    try:
+        models_list = sorted(m.id for m in extract._llm().models.list())
+    except Exception:  # noqa: BLE001 - listing is optional
+        models_list = []
+    return {"detail": f"{config.LLM_MODEL} replied: {reply[:40] or '(empty)'}", "models": models_list}
+
+
+def _test_radarr() -> dict:
+    status = radarr._get("system/status")
+    profiles = [p["name"] for p in radarr._get("qualityprofile")]
+    folders = [f["path"] for f in radarr._get("rootfolder")]
+    problems = []
+    if config.RADARR_QUALITY_PROFILE not in profiles:
+        problems.append(f"quality profile '{config.RADARR_QUALITY_PROFILE}' not found")
+    if config.RADARR_ROOT_FOLDER not in folders:
+        problems.append(f"root folder '{config.RADARR_ROOT_FOLDER}' not found")
+    detail = f"Radarr {status.get('version', '?')}" + (f" — {'; '.join(problems)}" if problems else " — OK")
+    return {"ok": not problems, "detail": detail, "profiles": profiles, "folders": folders}
+
+
+def _test_tmdb() -> dict:
+    import requests as _rq
+    resp = _rq.get("https://api.themoviedb.org/3/configuration",
+                   params={"api_key": config.TMDB_API_KEY}, timeout=15)
+    if resp.status_code != 200:
+        raise RuntimeError(f"TMDB rejected the API key ({resp.status_code}).")
+    account = "connected" if tmdb_list.is_authed() else "not connected (needed to create lists)"
+    return {"detail": f"API key OK; account {account}."}
+
+
+def _test_kometa() -> dict:
+    path = os.path.join(config.KOMETA_CONFIG_DIR, "config.yml")
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    import re as _re
+    if not _re.search(rf"^  {_re.escape(config.KOMETA_LIBRARY)}:(\s|$)", text, _re.M):
+        raise RuntimeError(f"Library '{config.KOMETA_LIBRARY}' not found in config.yml.")
+    settings.parse_extra_yaml(config.KOMETA_EXTRA_YAML)
+    import docker as _docker
+    state = _docker.from_env().containers.get(config.KOMETA_CONTAINER).status
+    return {"detail": f"config.yml has library '{config.KOMETA_LIBRARY}'; container "
+                      f"'{config.KOMETA_CONTAINER}' is {state}."}
+
+
+_TESTS = {"ai": _test_ai, "radarr": _test_radarr, "tmdb": _test_tmdb, "kometa": _test_kometa}
+
+
+@app.route("/api/tmdb/disconnect", methods=["POST"])
+def tmdb_disconnect():
+    from .models import kv_set
+    with get_session() as session:
+        kv_set(session, "tmdb_session", "")
+    return jsonify({"authed": False})
 
 
 @app.route("/schedules")

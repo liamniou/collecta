@@ -8,7 +8,15 @@ from openai import OpenAI
 from . import config
 from .metrics import LLM_REQUESTS
 
-_client = OpenAI(base_url=config.LLM_BASE_URL, api_key=config.LLM_API_KEY or "dummy")
+_clients: dict[tuple[str, str], OpenAI] = {}
+
+
+def _llm() -> OpenAI:
+    """Client for the current settings (they can change at runtime from the Settings page)."""
+    key = (config.LLM_BASE_URL, config.LLM_API_KEY or "dummy")
+    if key not in _clients:
+        _clients[key] = OpenAI(base_url=key[0], api_key=key[1])
+    return _clients[key]
 
 _SYSTEM = (
     "You identify MOVIE titles that are the MAIN SUBJECT of a social-media post. "
@@ -22,8 +30,9 @@ _SYSTEM = (
     "pad the list with famous movies that are not actually the subject. "
     "Prefer the canonical English title. Respond with a single JSON object of the form "
     '{"movies": [{"title": "<title>", "year": <release year or null>, '
-    '"confidence": <0..1>}]}. If the input is empty or contains no movie references, '
-    'return {"movies": []}.'
+    '"confidence": <0..1>, "evidence": "<the line or phrase of the text that names this '
+    'film, copied verbatim (max 200 chars); empty string if it only appears in an image>"}]}. '
+    'If the input is empty or contains no movie references, return {"movies": []}.'
 )
 
 
@@ -96,7 +105,7 @@ def _chunk_lines(text: str, limit: int) -> list[str]:
 
 def _extract_list_chunk(text: str) -> list[dict]:
     try:
-        resp = _client.chat.completions.create(
+        resp = _llm().chat.completions.create(
             model=config.LLM_MODEL,
             messages=[
                 {"role": "system", "content": _LIST_SYSTEM},
@@ -133,7 +142,7 @@ def _extract_once(source_text: str, image_paths: list[str]) -> list[dict]:
             content.append({"type": "image_url", "image_url": {"url": data_uri}})
 
     try:
-        resp = _client.chat.completions.create(
+        resp = _llm().chat.completions.create(
             model=config.LLM_MODEL,
             messages=[
                 {"role": "system", "content": _SYSTEM},
@@ -154,7 +163,7 @@ def _extract_once(source_text: str, image_paths: list[str]) -> list[dict]:
 
 def _fallback_text_only(source_text: str) -> str:
     try:
-        resp = _client.chat.completions.create(
+        resp = _llm().chat.completions.create(
             model=config.LLM_MODEL,
             messages=[
                 {"role": "system", "content": _SYSTEM},
@@ -203,8 +212,39 @@ def _parse(raw: str) -> list[dict]:
             "title": title,
             "year": year,
             "confidence": float(m.get("confidence", 0.0) or 0.0),
+            "evidence": " ".join(str(m.get("evidence") or "").split())[:300],
         })
     return out
+
+
+def _norm(text: str) -> str:
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
+    return " ".join("".join(c if c.isalnum() else " " for c in text).split())
+
+
+def locate_evidence(source_text: str, title: str, quote: str = "", max_len: int = 240) -> str:
+    """The source line that names `title`. The LLM's quote is kept only if it is really in the
+    text (models paraphrase); otherwise the first line containing the title is used."""
+    text_n = _norm(source_text)
+    if quote and _norm(quote) and _norm(quote) in text_n:
+        return quote[:max_len]
+    want = _norm(title)
+    if not want:
+        return ""
+    for line in (source_text or "").splitlines():
+        line_n = _norm(line)
+        if f" {want} " in f" {line_n} ":
+            line = " ".join(line.split())
+            if len(line) <= max_len:
+                return line
+            # Trim long paragraphs around the title.
+            at = line.casefold().find(title.casefold())
+            start = max(0, (at if at >= 0 else 0) - max_len // 3)
+            return ("…" if start else "") + line[start:start + max_len].strip() + "…"
+    return ""
 
 
 def suggest_list_name(source_text: str, titles: list[str] | None = None) -> str:
@@ -222,7 +262,7 @@ def suggest_list_name(source_text: str, titles: list[str] | None = None) -> str:
           "Base it on the headline when it is meaningful. Return ONLY the title."
     )
     try:
-        resp = _client.chat.completions.create(
+        resp = _llm().chat.completions.create(
             model=config.LLM_MODEL,
             messages=[
                 {"role": "system", "content": "You name movie collections concisely and specifically."},

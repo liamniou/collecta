@@ -48,7 +48,7 @@ class Job(Base):
     error = Column(Text, default="")
     content_type = Column(String(30), default="auto")
     tmdb_list_id = Column(String(30), default="")
-    kometa_order = Column(String(30), nullable=False, default=config.DEFAULT_KOMETA_ORDER,
+    kometa_order = Column(String(30), nullable=False, default=lambda: config.DEFAULT_KOMETA_ORDER,
                           server_default=config.DEFAULT_KOMETA_ORDER)
     radarr_status = Column(Text, default="")  # cached JSON map tmdb_id -> state
     radarr_checked_at = Column(DateTime)
@@ -68,6 +68,7 @@ class Candidate(Base):
     raw_title = Column(String(400))
     year_hint = Column(Integer)
     confidence = Column(Float, default=0.0)
+    evidence = Column(Text, default="")
 
     job = relationship("Job", back_populates="candidates")
 
@@ -84,6 +85,10 @@ class Match(Base):
     overview = Column(Text, default="")
     state = Column(String(20), default=REVIEW)
     alternates_json = Column(Text, default="[]")
+    # What the source said: the extracted title and the line it came from.
+    raw_title = Column(String(400), default="")
+    evidence = Column(Text, default="")
+    source_id = Column(Integer)  # JobSource it was imported from; NULL = the list's own source
     # NULL for matches created before this column existed; those count as already synced.
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -122,6 +127,7 @@ class JobSource(Base):
     extracted = Column(Integer, default=0)
     added = Column(Integer, default=0)
     message = Column(Text, default="")
+    source_text = Column(Text, default="")
     created_at = Column(DateTime, default=datetime.utcnow)
 
     job = relationship("Job", back_populates="sources")
@@ -188,6 +194,16 @@ def _migrate():
         match_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(matches)")}
         if "created_at" not in match_cols:
             conn.exec_driver_sql("ALTER TABLE matches ADD COLUMN created_at DATETIME")
+        for col, ddl in (("raw_title", "TEXT DEFAULT ''"), ("evidence", "TEXT DEFAULT ''"),
+                         ("source_id", "INTEGER")):
+            if col not in match_cols:
+                conn.exec_driver_sql(f"ALTER TABLE matches ADD COLUMN {col} {ddl}")
+        cand_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(candidates)")}
+        if "evidence" not in cand_cols:
+            conn.exec_driver_sql("ALTER TABLE candidates ADD COLUMN evidence TEXT DEFAULT ''")
+        src_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(job_sources)")}
+        if src_cols and "source_text" not in src_cols:
+            conn.exec_driver_sql("ALTER TABLE job_sources ADD COLUMN source_text TEXT DEFAULT ''")
         sched_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(schedules)")}
         if "last_extracted" not in sched_cols:
             conn.exec_driver_sql("ALTER TABLE schedules ADD COLUMN last_extracted INTEGER DEFAULT 0")

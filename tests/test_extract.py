@@ -13,7 +13,7 @@ from app import extract
 
 class LLMFailureTests(unittest.TestCase):
     def test_llm_errors_are_not_reported_as_empty_results(self):
-        with patch.object(extract._client.chat.completions, "create",
+        with patch.object(extract._llm().chat.completions, "create",
                           side_effect=RuntimeError("model_deprecated")):
             for list_mode in (True, False):
                 with self.subTest(list_mode=list_mode), \

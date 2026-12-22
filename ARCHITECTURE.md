@@ -205,6 +205,30 @@ matches auto-approved). Each import is recorded in `job_sources` and shown under
 sources**; Rescan and schedules only re-read the list's main source. The Publish card shows
 "N new titles not synced yet" for TMDB/Kometa until the next sync (`unsynced` in the job API).
 
+### Where each match came from
+Extraction asks the LLM for the verbatim line that names each film; `extract.locate_evidence`
+keeps it only if it really occurs in the text, else uses the first line containing the title
+(list pages always use the row itself). Stored per match (`raw_title`, `evidence`, `source_id`
+for imports; `__manual__` for titles added by hand). Older matches fall back to searching the
+saved text (`jobs.source_text`, `job_sources.source_text`). Each poster shows the snippet; clicking
+it opens the full source text with that line highlighted (`GET /api/jobs/<id>/source`).
+
+### Publish all
+`POST /api/jobs/<id>/publish-all` runs the publishers in `PUBLISH_ALL_TARGETS` order (default
+TMDB → Radarr → Kometa); Radarr is skipped when the TMDB sync failed. Returns 207 with
+per-target results if any step failed. The button becomes **Sync all** once everything is published.
+
+## 6b2. Settings
+
+`/settings` edits runtime config (`app/settings.py`): AI endpoint/key/model and Whisper URL,
+Radarr URL/key/quality profile/root folder, TMDB API key (+ account disconnect), Kometa library,
+container and collection template (default order, sync_mode, visibility flags, extra YAML merged
+into every collection; builder/order/visibility keys can't be overridden), and the Publish all
+targets. Overrides are stored as JSON in `kv["settings"]` and applied onto `config` at startup and
+on save; env values (Vaultwarden via doco-cd) remain the defaults and **Reset** returns to them.
+Secrets are write-only (only "…last4" is returned). Each group has a **Test** button that uses the
+saved values. The page holds credentials, so keep the app behind Cloudflare Access.
+
 ## 6c. Monitoring
 
 `GET /metrics` (Prometheus format), scraped by Alloy (`job="collecta"`, `192.168.0.237:5053`).

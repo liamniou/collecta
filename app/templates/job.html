@@ -48,6 +48,24 @@
   .movie .body { padding:10px 10px 10px; display:flex; flex-direction:column; flex:1; gap:2px; }
   .movie .t { font-size:13px; font-weight:600; line-height:1.3; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
   .movie .y { font-size:12px; color:var(--muted-foreground); }
+  .mv-src { display:flex; gap:5px; align-items:flex-start; margin-top:6px; padding:5px 6px; border-radius:6px;
+    background:var(--muted); color:var(--muted-foreground); font-size:11.5px; line-height:1.35; cursor:pointer;
+    border:0; text-align:left; font-family:inherit; width:100%; }
+  .mv-src:hover { color:var(--foreground); }
+  .mv-src .icon { flex-shrink:0; margin-top:1px; opacity:.7; }
+  .mv-src span { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; overflow-wrap:anywhere; }
+  .mv-src mark, .src-text mark { background:color-mix(in srgb, var(--warning) 30%, transparent); color:inherit; border-radius:3px; padding:0 1px; }
+  .mv-src.none { font-style:italic; }
+  .src-meta { font-size:13px; margin-bottom:10px; display:flex; flex-direction:column; gap:4px; }
+  .src-meta b { font-weight:500; }
+  .src-text { white-space:pre-wrap; font:12.5px/1.6 var(--font-mono); background:var(--muted); border-radius:10px;
+    padding:12px 14px; max-height:55vh; overflow:auto; overflow-wrap:anywhere; margin:0; }
+  .src-text .hit { background:color-mix(in srgb, var(--warning) 18%, transparent); display:block; margin:0 -14px; padding:0 14px; }
+  .src-tabs { margin-bottom:10px; flex-wrap:wrap; }
+  .pub-all { width:100%; margin-bottom:14px; }
+  .pub-results { display:flex; flex-direction:column; gap:6px; margin:-4px 0 14px; font-size:12.5px; }
+  .pub-results .row { display:flex; gap:8px; align-items:flex-start; }
+  .pub-results .row .badge { flex-shrink:0; }
   .movie .rlink { text-decoration:none; align-self:flex-start; }
   .movie .rstatus { margin-top:6px; }
   .movie .actions { display:flex; gap:4px; margin-top:auto; padding-top:10px; }
@@ -136,6 +154,8 @@
             <span id="tmdbStatus"></span>
           </div>
           <div class="card-body">
+            <button class="btn pub-all" id="pubAll" title="Runs every target enabled in Settings, in order">{{ icon('send', 15) }}<span>Publish all</span></button>
+            <div class="pub-results" id="pubAllResults" hidden></div>
             <div class="targets">
               <div class="target">
                 <div class="tgt-icon">{{ icon('lists', 16) }}<span class="dot" id="dotTmdb"></span></div>
@@ -197,6 +217,13 @@
     </div>
   </div>
 </div>
+
+<dialog id="srcDlg" style="width:min(820px, calc(100vw - 32px))">
+  <div class="dlg-head"><h3 id="srcTitle">Source text</h3>
+    <form method="dialog"><button class="btn ghost sm icon-only" title="Close">{{ icon('x') }}</button></form>
+  </div>
+  <div class="dlg-body" id="srcBody"></div>
+</dialog>
 
 <dialog id="dlg" style="width:min(720px, calc(100vw - 32px))">
   <div class="dlg-head"><h3 id="dlgTitle">Search</h3>
@@ -334,8 +361,17 @@
 
     function renderSource() {
       const el = $('sourceLine');
-      if (JOB.content_type === 'pasted_text') { el.innerHTML = ICON('clipboard', 14) + '<span>Pasted text</span>'; return; }
-      el.innerHTML = ICON('link', 14) + '<a href="' + esc(JOB.source_url) + '" target="_blank" rel="noopener">' + esc(JOB.source_url) + '</a>';
+      if (JOB.content_type === 'pasted_text') {
+        el.innerHTML = ICON('clipboard', 14) + '<span>Pasted text</span>' + srcButton();
+        el.querySelector('#viewSource').onclick = () => openSourceText(null);
+        return;
+      }
+      el.innerHTML = ICON('link', 14) + '<a href="' + esc(JOB.source_url) + '" target="_blank" rel="noopener">' + esc(JOB.source_url) + '</a>' +
+        srcButton();
+      el.querySelector('#viewSource').onclick = () => openSourceText(null);
+    }
+    function srcButton() {
+      return '<button class="btn ghost xs" id="viewSource" style="margin-left:6px">' + ICON('file-text', 13) + 'Source text</button>';
     }
 
     function renderImports() {
@@ -376,6 +412,7 @@
         (unmatched ? '<span class="badge warning nomatch">No TMDB match</span>' : '') +
         (m.state === 'review' && !unmatched ? '<span class="badge info nomatch">Review</span>' : '') + '</div>' +
         '<div class="body"><div class="t" title="' + esc(m.title) + '">'+ esc(m.title) +'</div><div class="y">'+ (m.year||'') +'</div>' +
+        srcSnippet(m) +
         (RADARR_STATUS[m.tmdb_id] ? radarrBadge(RADARR_STATUS[m.tmdb_id], m.tmdb_id) : '') +
         '<div class="actions">' + actions + '</div></div>';
       const approve = el.querySelector('.btn-approve');
@@ -383,7 +420,67 @@
       el.querySelector('.btn-reject').onclick = () => update([{ id:m.id, state:'rejected' }]);
       const swap = el.querySelector('.btn-swap');
       if (swap) swap.onclick = () => openSwap(m);
+      el.querySelector('.mv-src').onclick = () => openSourceText(m);
       return el;
+    }
+
+    // Highlight `needle` inside already-escaped text, accent/case-insensitively where possible.
+    function highlight(text, needle) {
+      const safe = esc(text);
+      if (!needle) return safe;
+      const i = text.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
+      if (i < 0) return safe;
+      return esc(text.slice(0, i)) + '<mark>' + esc(text.slice(i, i + needle.length)) + '</mark>' + esc(text.slice(i + needle.length));
+    }
+
+    function srcSnippet(m) {
+      if (m.manual) return '<button class="mv-src none" title="Added by hand">' + ICON('plus', 12) + '<span>Added by hand</span></button>';
+      if (!m.evidence) return '<button class="mv-src none" title="Show the full source text">' + ICON('quote', 12) + '<span>Not found in the source text</span></button>';
+      const renamed = m.raw_title && m.raw_title.toLocaleLowerCase() !== (m.title || '').toLocaleLowerCase();
+      const tip = (renamed ? 'Extracted as "' + m.raw_title + '"\n' : '') + m.evidence + (m.source_label ? '\n— ' + m.source_label : '');
+      // Long paragraphs often name several films: start the 3-line snippet just before this one.
+      const needle = m.raw_title || m.title || '';
+      let text = m.evidence;
+      const at = text.toLocaleLowerCase().indexOf(needle.toLocaleLowerCase());
+      if (at > 40) { const cut = text.lastIndexOf(' ', at - 25); text = '…' + text.slice(cut > 0 ? cut + 1 : at - 25); }
+      return '<button class="mv-src" title="' + esc(tip) + '">' + ICON('quote', 12) + '<span>' +
+        highlight(text, needle) + '</span></button>';
+    }
+
+    let SOURCES = null;
+    async function openSourceText(m) {
+      const d = $('srcDlg');
+      $('srcBody').innerHTML = '<span class="muted">Loading…</span>';
+      d.showModal();
+      if (!SOURCES) {
+        try { SOURCES = (await (await fetch('/api/jobs/' + JOB_ID + '/source')).json()).sources || []; }
+        catch (e) { $('srcBody').textContent = 'Could not load the source text.'; return; }
+      }
+      const pick = (m && m.source_id) ? SOURCES.find(x => x.id === m.source_id) : SOURCES[0];
+      $('srcTitle').textContent = m ? m.title + (m.year ? ' (' + m.year + ')' : '') : 'Source text';
+      let meta = '';
+      if (m) {
+        if (m.manual) meta += '<div>Added by hand — not from a source.</div>';
+        else if (m.raw_title) meta += '<div>Extracted as <b>' + esc(m.raw_title) + '</b>' +
+          (m.raw_title.toLocaleLowerCase() !== (m.title || '').toLocaleLowerCase() ? ', matched on TMDB as <b>' + esc(m.title) + '</b>' : '') + '</div>';
+        if (!m.manual && !m.evidence) meta += '<div class="muted">This title wasn\'t found word-for-word in the text — it may come from an image, a transcript, or a translated title.</div>';
+      }
+      const tabs = SOURCES.length > 1 ? '<div class="seg src-tabs">' + SOURCES.map((x, i) =>
+        '<button data-i="' + i + '" class="' + (x === pick ? 'on' : '') + '">' + esc(i === 0 ? 'Main source' : 'Import ' + i) + '</button>').join('') + '</div>' : '';
+      const render = (src) => {
+        const needle = m && m.evidence ? m.evidence : '';
+        const lines = (src.text || '').split('\n');
+        const hitAt = needle ? lines.findIndex(l => l.replace(/\s+/g, ' ').includes(needle.replace(/…/g, '').trim().slice(0, 60))) : -1;
+        const body = src.text ? lines.map((l, i) => i === hitAt
+            ? '<span class="hit" id="srcHit">' + highlight(l, m.raw_title || m.title) + '</span>' : esc(l)).join('\n')
+          : '<span class="muted">No text was saved for this source (lists made before Dec 2026 imports, or image-only posts).</span>';
+        $('srcBody').innerHTML = meta + tabs +
+          '<div class="src-meta"><div class="muted">' + ICON(src.label === 'Pasted text' ? 'clipboard' : 'link', 13) + ' ' + esc(src.label) + '</div></div>' +
+          '<pre class="src-text">' + body + '</pre>';
+        $('srcBody').querySelectorAll('.src-tabs button').forEach(b => b.onclick = () => render(SOURCES[+b.dataset.i]));
+        const hit = $('srcHit'); if (hit) hit.scrollIntoView({ block: 'center' });
+      };
+      if (pick) render(pick); else $('srcBody').textContent = 'No source text saved.';
     }
 
     function renderGrid() {
@@ -557,11 +654,48 @@
         done: !!lastOk('kometa'), createLabel: 'Create', updateLabel: 'Update', todoText: 'Not created yet',
         doneText: ok => (pubs.filter(p => p.target === 'kometa' && p.status === 'ok').length > 1 ? 'Updated ' : 'Created ') + ago(ok.at),
       });
+      // "Publish all" becomes "Sync all" once every enabled target has been published.
+      const allDone = PUBLISH_ALL.every(t => t === 'tmdb' ? tmdbDone : !!lastOk(t));
+      const pending = Object.values(JOB.unsynced || {}).reduce((a, b) => a + b, 0);
+      const pa = $('pubAll');
+      if (!pa.disabled) {
+        pa.innerHTML = ICON(allDone ? 'refresh' : 'send', 15) + '<span>' +
+          (allDone ? (pending ? 'Sync all (' + pending + ' new)' : 'Sync all') : 'Publish all') + '</span>';
+        pa.classList.toggle('outline', allDone && !pending);
+      }
+      pa.hidden = !PUBLISH_ALL.length;
     }
 
     $('pubRadarr').onclick = (e) => publish('radarr', e.currentTarget);
     $('pubKometa').onclick = (e) => publish('kometa', e.currentTarget);
     $('pubTmdb').onclick = (e) => publish('tmdb', e.currentTarget);
+
+    const PUBLISH_ALL = {{ publish_all_targets | tojson }};
+    const PUB_KIND = { ok:'success', error:'destructive', skip:'warning' };
+    $('pubAll').title = 'Runs ' + PUBLISH_ALL.map(t => TARGET_NAME[t]).join(' → ') + ' (change in Settings)';
+    $('pubAll').onclick = async () => {
+      const btn = $('pubAll'), box = $('pubAllResults');
+      const orig = btn.innerHTML;
+      btn.disabled = true;
+      ['pubTmdb', 'pubRadarr', 'pubKometa'].forEach(id => $(id).disabled = true);
+      btn.innerHTML = '<span class="spinner"></span>Publishing to ' + PUBLISH_ALL.map(t => TARGET_NAME[t]).join(', ') + '…';
+      box.hidden = true;
+      try {
+        const r = await fetch('/api/jobs/' + JOB_ID + '/publish-all', { method:'POST' });
+        const d = await r.json();
+        if (d.error) { toast(d.error, 'error'); }
+        else {
+          box.innerHTML = d.results.map(x => '<div class="row"><span class="badge ' + (PUB_KIND[x.status] || '') + '">' +
+            TARGET_NAME[x.target] + '</span><span class="muted">' + esc(x.status === 'ok' ? 'Done' : x.detail) + '</span></div>').join('');
+          box.hidden = false;
+          toast(d.ok ? 'Published everywhere.' : 'Some steps failed — see Publish.', d.ok ? '' : 'error');
+        }
+        JOB = await (await fetch('/api/jobs/' + JOB_ID)).json();
+        renderLog(); renderKometaOrder();
+      } catch (e) { toast('Request failed.', 'error'); }
+      btn.disabled = false; btn.innerHTML = orig;
+      updatePublishButtons();
+    };
 
     const RADARR_LABELS = {
       downloaded:    ['In Radarr',       'success'],

@@ -35,6 +35,15 @@ KOMETA_ORDER_OPTIONS = {
     "title.desc": "Title (Z-A)",
     "custom": "TMDB list order",
 }
+# Collection template (editable on the Settings page).
+KOMETA_SYNC_MODE = "sync"
+KOMETA_VISIBLE_HOME = True
+KOMETA_VISIBLE_SHARED = True
+KOMETA_VISIBLE_LIBRARY = True
+KOMETA_EXTRA_YAML = ""
+
+# Targets the "Publish all" button runs, in order.
+PUBLISH_ALL_TARGETS = ["tmdb", "radarr", "kometa"]
 
 DATA_DIR = _clean(os.getenv("DATA_DIR", "/data"))
 DATABASE_URL = _clean(os.getenv("DATABASE_URL")) or f"sqlite:///{os.path.join(DATA_DIR, 'collecta.db')}"
