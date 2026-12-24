@@ -34,7 +34,9 @@ _SYSTEM = (
     "Prefer the canonical English title. Respond with a single JSON object of the form "
     '{"movies": [{"title": "<title>", "year": <release year or null>, '
     '"confidence": <0..1>, "evidence": "<the line or phrase of the text that names this '
-    'film, copied verbatim (max 200 chars); empty string if it only appears in an image>"}]}. '
+    'film, copied verbatim (max 200 chars); empty string if it only appears in an image>", '
+    '"image": <number of the attached image in which the title is written most legibly, '
+    'or null if no image shows it>}]}. '
     'If the input is empty or contains no movie references, return {"movies": []}.'
 )
 
@@ -78,12 +80,15 @@ def extract_titles(source_text: str, image_paths: list[str], list_mode: bool = F
 
 
 def _dedupe(results: list[dict]) -> list[dict]:
-    seen, out = set(), []
+    seen, out = {}, []
     for m in results:
         key = (m["title"].strip().lower(), m.get("year"))
         if key in seen:
+            # The caption often names a film whose card only shows up in a later batch.
+            if not seen[key].get("image_path") and m.get("image_path"):
+                seen[key]["image_path"] = m["image_path"]
             continue
-        seen.add(key)
+        seen[key] = m
         out.append(m)
     return out
 
@@ -139,9 +144,12 @@ def _extract_once(source_text: str, image_paths: list[str]) -> list[dict]:
             f"{source_text or '(no text extracted)'}"
         ),
     }]
+    attached = []
     for path in image_paths:
         data_uri = _image_data_uri(path)
         if data_uri:
+            attached.append(path)
+            content.append({"type": "text", "text": f"Image {len(attached)}:"})
             content.append({"type": "image_url", "image_url": {"url": data_uri}})
 
     try:
@@ -159,9 +167,9 @@ def _extract_once(source_text: str, image_paths: list[str]) -> list[dict]:
     except Exception as exc:  # noqa: BLE001 - some proxies reject response_format/vision
         LLM_REQUESTS.labels("extract", "error").inc()
         print(f"[extract] structured call failed ({exc}); retrying as plain text")
-        raw = _fallback_text_only(source_text)
+        raw, attached = _fallback_text_only(source_text), []
 
-    return _parse(raw)
+    return _parse(raw, attached)
 
 
 def _fallback_text_only(source_text: str) -> str:
@@ -182,7 +190,7 @@ def _fallback_text_only(source_text: str) -> str:
         raise
 
 
-def _parse(raw: str) -> list[dict]:
+def _parse(raw: str, images: list[str] | None = None) -> list[dict]:
     raw = raw.strip()
     if raw.startswith("```"):
         raw = raw.strip("`")
@@ -211,8 +219,13 @@ def _parse(raw: str) -> list[dict]:
             year = int(year) if year else None
         except (TypeError, ValueError):
             year = None
+        try:
+            number = int(m.get("image") or 0)
+        except (TypeError, ValueError):
+            number = 0
         out.append({
             "title": title,
+            "image_path": images[number - 1] if images and 0 < number <= len(images) else "",
             "year": year,
             "confidence": float(m.get("confidence", 0.0) or 0.0),
             "evidence": " ".join(str(m.get("evidence") or "").split())[:300],

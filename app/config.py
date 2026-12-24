@@ -52,6 +52,7 @@ DATABASE_URL = _clean(os.getenv("DATABASE_URL")) or f"sqlite:///{os.path.join(DA
 SCHEDULER_TICK_SECONDS = int(_clean(os.getenv("SCHEDULER_TICK_SECONDS")) or 60)
 
 JOBS_DIR = os.path.join(DATA_DIR, "jobs")
+FRAMES_DIR = os.path.join(DATA_DIR, "frames")  # images shown as the origin of a match
 
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(JOBS_DIR, exist_ok=True)

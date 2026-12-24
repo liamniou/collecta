@@ -88,6 +88,7 @@ class Match(Base):
     # What the source said: the extracted title and the line it came from.
     raw_title = Column(String(400), default="")
     evidence = Column(Text, default="")
+    evidence_image = Column(String(40), default="")  # file in FRAMES_DIR showing the title
     source_id = Column(Integer)  # JobSource it was imported from; NULL = the list's own source
     # NULL for matches created before this column existed; those count as already synced.
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -195,7 +196,7 @@ def _migrate():
         if "created_at" not in match_cols:
             conn.exec_driver_sql("ALTER TABLE matches ADD COLUMN created_at DATETIME")
         for col, ddl in (("raw_title", "TEXT DEFAULT ''"), ("evidence", "TEXT DEFAULT ''"),
-                         ("source_id", "INTEGER")):
+                         ("evidence_image", "VARCHAR(40) DEFAULT ''"), ("source_id", "INTEGER")):
             if col not in match_cols:
                 conn.exec_driver_sql(f"ALTER TABLE matches ADD COLUMN {col} {ddl}")
         cand_cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(candidates)")}

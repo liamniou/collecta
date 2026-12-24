@@ -7,10 +7,10 @@ import time
 import traceback
 from datetime import datetime, timedelta
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory
 from flask_cors import CORS
 
-from . import config, content_kb, extract, ingest, metrics, models, settings, tmdb
+from . import config, content_kb, extract, frames, ingest, metrics, models, settings, tmdb
 from .models import (
     APPROVED, AWAITING_APPROVAL, DONE, EXTRACTING, INGESTING, MATCHING, REJECTED,
     REVIEW, Job, JobSource, Match, Publish, Schedule, get_session,
@@ -159,16 +159,28 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
         seen_raw = {(c.raw_title or "").strip().lower() for c in job.candidates}
         seen_tmdb = {m.tmdb_id for m in job.matches if m.tmdb_id}
         seen_unmatched = {(m.title or "").strip().lower() for m in job.matches if not m.tmdb_id}
+        # Rescans add the missing frame to this source's older matches.
+        frameless = [m for m in job.matches
+                     if m.source_id == source_id and not m.evidence_image and m.evidence != MANUAL_EVIDENCE]
+
+        def add_missing_frame(image_path: str, same) -> None:
+            for m in frameless:
+                if image_path and not m.evidence_image and same(m):
+                    m.evidence_image = frames.save(image_path)
+
         for cand in candidates:
             raw_key = cand["title"].strip().lower()
+            image_path = cand.get("image_path", "")
             if raw_key in seen_raw:
+                add_missing_frame(image_path, lambda m: (m.raw_title or m.title or "").strip().lower() == raw_key)
                 continue
             seen_raw.add(raw_key)
             evidence = extract.locate_evidence(
                 ingested["source_text"], cand["title"], cand.get("evidence", ""))
             if not evidence and ingested["image_paths"]:
                 evidence = "Seen in an image or video frame of the post (not in its text)."
-            origin = {"raw_title": cand["title"], "evidence": evidence, "source_id": source_id}
+            origin = {"raw_title": cand["title"], "evidence": evidence, "source_id": source_id,
+                      "evidence_image": ""}
             session.add(models.Candidate(
                 job_id=job_id, raw_title=cand["title"],
                 year_hint=cand["year"], confidence=cand["confidence"], evidence=evidence,
@@ -179,6 +191,7 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
                 if raw_key in seen_unmatched:
                     continue
                 seen_unmatched.add(raw_key)
+                origin["evidence_image"] = frames.save(image_path) if image_path else ""
                 session.add(Match(
                     job_id=job_id, tmdb_id=None, title=cand["title"],
                     year=cand["year"], poster_path="", overview="", state=REVIEW,
@@ -189,8 +202,10 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
                 continue
             best = matched["best"]
             if best["tmdb_id"] in seen_tmdb:
+                add_missing_frame(image_path, lambda m: m.tmdb_id == best["tmdb_id"])
                 continue
             seen_tmdb.add(best["tmdb_id"])
+            origin["evidence_image"] = frames.save(image_path) if image_path else ""
             state = APPROVED if auto_approve and cand["confidence"] >= 0.6 else REVIEW
             session.add(Match(
                 job_id=job_id, tmdb_id=best["tmdb_id"], title=best["title"],
@@ -568,6 +583,7 @@ def _match_origin(job: Job, m: Match, sources: dict) -> dict:
     return {
         "raw_title": m.raw_title or "",
         "evidence": evidence,
+        "image_url": f"/api/frames/{m.evidence_image}" if m.evidence_image else "",
         "source_label": ("Pasted text" if src.content_type == "pasted_text" else src.url) if src else "",
         "source_id": m.source_id,
         "manual": manual,
@@ -769,7 +785,10 @@ def delete_job(job_id: str):
 def _delete_job(session, job: Job) -> None:
     # Otherwise the next scheduled run would silently recreate the list.
     session.query(Schedule).filter_by(job_id=job.id).delete()
+    images = {m.evidence_image for m in job.matches if m.evidence_image}
     session.delete(job)  # cascades to candidates/matches/publishes
+    session.flush()
+    frames.delete_unused(session, images)
 
 
 @app.route("/api/jobs/<job_id>/kometa-run", methods=["POST"])
@@ -889,7 +908,7 @@ def _merge_matches(session, job: Job, target: Job, moving: list[Match]) -> int:
             job_id=target.id, tmdb_id=m.tmdb_id, title=m.title, year=m.year,
             poster_path=m.poster_path, overview=m.overview, state=m.state,
             alternates_json=m.alternates_json, raw_title=m.raw_title, evidence=m.evidence,
-            source_id=source_ids[m.source_id],
+            evidence_image=m.evidence_image, source_id=source_ids[m.source_id],
         ))
         if m.raw_title:
             # Rescans skip known raw titles, so swapped matches aren't re-added as the original guess.
@@ -1029,6 +1048,12 @@ def job_source_text(job_id: str):
         texts += [{"id": src.id, "label": "Pasted text" if src.content_type == "pasted_text" else src.url,
                    "text": src.source_text or ""} for src in sorted(job.sources, key=lambda x: x.id)]
         return jsonify({"sources": texts})
+
+
+@app.route("/api/frames/<name>")
+def frame_image(name: str):
+    # Names are content hashes, so the browser can cache them for good.
+    return send_from_directory(config.FRAMES_DIR, name, max_age=31536000)
 
 
 @app.route("/api/jobs/<job_id>/tmdb", methods=["POST"])

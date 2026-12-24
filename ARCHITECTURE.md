@@ -214,6 +214,10 @@ keeps it only if it really occurs in the text, else uses the first line containi
 for imports; `__manual__` for titles added by hand). Older matches fall back to searching the
 saved text (`jobs.source_text`, `job_sources.source_text`). Each poster shows the snippet; clicking
 it opens the full source text with that line highlighted (`GET /api/jobs/<id>/source`).
+For titles read from a post image or video frame, the model also returns which image showed it; a
+copy is kept in `DATA_DIR/frames` (`matches.evidence_image`, served by `GET /api/frames/<name>`)
+and shown in the same popup. Rescan fills in frames for older matches of the main source; files
+are deleted with the last list that uses them.
 
 ### Publish all
 `POST /api/jobs/<id>/publish-all` runs the publishers in `PUBLISH_ALL_TARGETS` order (default

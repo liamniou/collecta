@@ -62,6 +62,11 @@
   .src-text { white-space:pre-wrap; font:12.5px/1.6 var(--font-mono); background:var(--muted); border-radius:10px;
     padding:12px 14px; max-height:55vh; overflow:auto; overflow-wrap:anywhere; margin:0; }
   .src-text .hit { background:color-mix(in srgb, var(--warning) 18%, transparent); display:block; margin:0 -14px; padding:0 14px; }
+  .src-cols { display:flex; gap:16px; align-items:flex-start; margin-top:10px; }
+  .src-cols .src-main { flex:1; min-width:0; }
+  .src-frame { flex:0 0 auto; max-width:min(48%, 380px); }
+  .src-frame img { display:block; max-width:100%; max-height:62vh; border-radius:10px; border:1px solid var(--border); }
+  @media (max-width: 640px) { .src-cols { flex-direction:column; } .src-frame { max-width:100%; align-self:center; } }
   .src-tabs { margin-bottom:10px; flex-wrap:wrap; }
   .pub-all { width:100%; margin-bottom:14px; }
   .pub-results { display:flex; flex-direction:column; gap:6px; margin:-4px 0 14px; font-size:12.5px; }
@@ -485,9 +490,13 @@
         else if (m.raw_title) meta += '<div>Extracted as <b>' + esc(m.raw_title) + '</b>' +
           (m.raw_title.toLocaleLowerCase() !== (m.title || '').toLocaleLowerCase() ? ', matched on TMDB as <b>' + esc(m.title) + '</b>' : '') + '</div>';
         if (!m.manual && !m.evidence) meta += '<div class="muted">This title wasn\'t found word-for-word in the text — it may come from an image, a transcript, or a translated title.</div>';
+        if (!m.image_url && (m.evidence || '').startsWith('Seen in an image'))
+          meta += '<div class="muted">No frame was saved for this title. Rescan the list to try to capture it.</div>';
       }
       const tabs = SOURCES.length > 1 ? '<div class="seg src-tabs">' + SOURCES.map((x, i) =>
         '<button data-i="' + i + '" class="' + (x === pick ? 'on' : '') + '">' + esc(i === 0 ? 'Main source' : 'Import ' + i) + '</button>').join('') + '</div>' : '';
+      const frame = m && m.image_url ? '<a class="src-frame" href="' + esc(m.image_url) + '" target="_blank" rel="noopener" title="Open full size">' +
+        '<img src="' + esc(m.image_url) + '" alt="Image in which ' + esc(m.raw_title || m.title).replace(/"/g, '&quot;') + ' was found"></a>' : '';
       const render = (src) => {
         const needle = m && m.evidence ? m.evidence : '';
         const lines = (src.text || '').split('\n');
@@ -495,9 +504,9 @@
         const body = src.text ? lines.map((l, i) => i === hitAt
             ? '<span class="hit" id="srcHit">' + highlight(l, m.raw_title || m.title) + '</span>' : esc(l)).join('\n')
           : '<span class="muted">No text was saved for this source (lists made before Dec 2026 imports, or image-only posts).</span>';
-        $('srcBody').innerHTML = meta + tabs +
+        $('srcBody').innerHTML = meta + '<div class="src-cols">' + frame + '<div class="src-main">' + tabs +
           '<div class="src-meta"><div class="muted">' + ICON(src.label === 'Pasted text' ? 'clipboard' : 'link', 13) + ' ' + esc(src.label) + '</div></div>' +
-          '<pre class="src-text">' + body + '</pre>';
+          '<pre class="src-text">' + body + '</pre></div></div>';
         $('srcBody').querySelectorAll('.src-tabs button').forEach(b => b.onclick = () => render(SOURCES[+b.dataset.i]));
         const hit = $('srcHit'); if (hit) hit.scrollIntoView({ block: 'center' });
       };
