@@ -3,7 +3,7 @@
 # Extend by adding entries here (no code change needed for new detection rules).
 #
 # strategy values understood by app/ingest.py:
-#   video  -> download media with yt-dlp, transcribe audio (whisper), read thumbnails
+#   video  -> download media with yt-dlp, transcribe audio (whisper), read on-screen text from sampled frames
 #   images -> download post images (+caption), read posters/on-screen text via vision
 #   text   -> extract written text only (Reddit JSON/render, article scrape)
 #   list_page -> structured list/table page (Wikipedia etc.); a URL #fragment scopes to that section

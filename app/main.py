@@ -167,7 +167,7 @@ def _parse_into_job_inner(job_id: str, fresh: bool, auto_approve: bool, kind: st
             evidence = extract.locate_evidence(
                 ingested["source_text"], cand["title"], cand.get("evidence", ""))
             if not evidence and ingested["image_paths"]:
-                evidence = "Seen in an image of the post (not in its text)."
+                evidence = "Seen in an image or video frame of the post (not in its text)."
             origin = {"raw_title": cand["title"], "evidence": evidence, "source_id": source_id}
             session.add(models.Candidate(
                 job_id=job_id, raw_title=cand["title"],
@@ -762,10 +762,14 @@ def delete_job(job_id: str):
         job = session.get(Job, job_id)
         if not job:
             return jsonify({"error": "not found"}), 404
-        # Otherwise the next scheduled run would silently recreate the list.
-        session.query(Schedule).filter_by(job_id=job_id).delete()
-        session.delete(job)  # cascades to candidates/matches/publishes
+        _delete_job(session, job)
     return jsonify({"ok": True})
+
+
+def _delete_job(session, job: Job) -> None:
+    # Otherwise the next scheduled run would silently recreate the list.
+    session.query(Schedule).filter_by(job_id=job.id).delete()
+    session.delete(job)  # cascades to candidates/matches/publishes
 
 
 @app.route("/api/jobs/<job_id>/kometa-run", methods=["POST"])
@@ -823,6 +827,75 @@ def import_into_job(job_id: str):
         source_id = src.id
     _job_queue.put(("import", source_id))
     return jsonify({"id": job_id, "import_id": source_id})
+
+
+@app.route("/api/jobs/<job_id>/add-to", methods=["POST"])
+def add_to_list(job_id: str):
+    """Merge this list's reviewed titles into another list, optionally removing this one."""
+    data = request.get_json(force=True) or {}
+    target_id = str(data.get("target_id") or "").strip()
+    if not target_id:
+        return jsonify({"error": "Pick a list to add the titles to."}), 400
+    if target_id == job_id:
+        return jsonify({"error": "Pick a different list."}), 400
+    with get_session() as session:
+        job, target = session.get(Job, job_id), session.get(Job, target_id)
+        if not job or not target:
+            return jsonify({"error": "not found"}), 404
+        if job.status in _ACTIVE_JOB or target.status in _ACTIVE_JOB:
+            return jsonify({"error": "Wait for parsing to finish."}), 409
+        moving = [m for m in sorted(job.matches, key=lambda x: x.id) if m.state != REJECTED]
+        if not moving:
+            return jsonify({"error": "This list has no titles to add."}), 400
+        added = _merge_matches(session, job, target, moving)
+        if target.status == models.ERROR:
+            target.status, target.stage, target.error = AWAITING_APPROVAL, "Review the matches", ""
+        if data.get("remove"):
+            _delete_job(session, job)
+    return jsonify({"id": target_id, "added": added, "skipped": len(moving) - added})
+
+
+def _merge_matches(session, job: Job, target: Job, moving: list[Match]) -> int:
+    """Copy matches with their review state and origin, skipping titles `target` already has."""
+    seen_tmdb = {m.tmdb_id for m in target.matches if m.tmdb_id}
+    seen_titles = {(m.raw_title or m.title or "").strip().lower() for m in target.matches}
+    new = []
+    for m in moving:
+        title = (m.raw_title or m.title or "").strip().lower()
+        if (m.tmdb_id in seen_tmdb) if m.tmdb_id else (title in seen_titles):
+            continue
+        seen_titles.add(title)
+        if m.tmdb_id:
+            seen_tmdb.add(m.tmdb_id)
+        new.append(m)
+
+    # The list's own source (None) plus the sources that had been imported into it.
+    origins = {None: (job.source_url, job.content_type or "auto", job.source_text)}
+    origins.update({s.id: (s.url, s.content_type, s.source_text) for s in job.sources})
+    source_ids = {}
+    for old_id in dict.fromkeys([None, *(m.source_id for m in new)]):
+        url, content_type, text = origins.get(old_id, origins[None])
+        count = sum(1 for m in new if m.source_id == old_id)
+        src = JobSource(
+            job_id=target.id, url=url, content_type=content_type, source_text=text, status="ok",
+            extracted=sum(1 for m in moving if m.source_id == old_id), added=count,
+            message=f"Added from the list '{job.list_name or 'Untitled list'}'")
+        session.add(src)
+        session.flush()
+        source_ids[old_id] = src.id
+
+    for m in new:
+        session.add(Match(
+            job_id=target.id, tmdb_id=m.tmdb_id, title=m.title, year=m.year,
+            poster_path=m.poster_path, overview=m.overview, state=m.state,
+            alternates_json=m.alternates_json, raw_title=m.raw_title, evidence=m.evidence,
+            source_id=source_ids[m.source_id],
+        ))
+        if m.raw_title:
+            # Rescans skip known raw titles, so swapped matches aren't re-added as the original guess.
+            session.add(models.Candidate(job_id=target.id, raw_title=m.raw_title,
+                                         year_hint=m.year, evidence=m.evidence))
+    return len(new)
 
 
 @app.route("/api/jobs/<job_id>/kometa-order", methods=["POST"])

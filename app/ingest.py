@@ -1,13 +1,14 @@
 """Stage 1: turn a link into consolidated text + downloaded images.
 
 Parsing is strategy-based (see content_types.yaml / content_kb):
-  video  -> yt-dlp media + whisper transcript + thumbnails
+  video  -> yt-dlp media + whisper transcript + thumbnails + sampled frames (on-screen text)
   images -> post images (+caption) for vision
   text   -> written text only (Reddit / article scrape)
   auto   -> try media, then Reddit/website text (the original behaviour)
 """
 import glob
 import os
+import subprocess
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -20,6 +21,9 @@ from . import config, content_kb
 _UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36"
 _IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 _MAX_IMAGES = 6
+_MAX_FRAMES = 60
+_MAX_SAMPLES = 300  # frames looked at before near-duplicates are dropped
+_MAX_FRAMES_DURATION = 15 * 60  # seconds; longer videos are transcribed only
 
 
 def ingest(url: str, work_dir: str, content_type: str = "auto") -> dict:
@@ -70,12 +74,67 @@ def _ingest_video(url: str, work_dir: str) -> dict:
             texts.append(page["caption"])
         if page["video_path"]:
             audio_paths = [page["video_path"]]
+            images.extend(_sample_frames(page["video_path"], work_dir))
+    else:
+        images.extend(_ytdlp_frames(url, work_dir, media))
 
     if audio_paths:
         transcript = _transcribe(audio_paths[0])
         if transcript:
             texts.append(f"[transcript]\n{transcript}")
-    return _finish(texts, images)
+    return _finish(texts, images, max_images=_MAX_IMAGES + _MAX_FRAMES)
+
+
+def _ytdlp_frames(url: str, work_dir: str, media: dict) -> list[str]:
+    """Download the video track of a single short video and sample its frames."""
+    if media["entry_count"] != 1:
+        return []
+    if media["duration"] > _MAX_FRAMES_DURATION:
+        print(f"[ingest] video is {media['duration']:.0f}s long; not reading on-screen text")
+        return []
+    opts = _ytdlp_opts()
+    opts.update({
+        "outtmpl": os.path.join(work_dir, "video.%(ext)s"),
+        "format": "bv*/b",
+        "format_sort": ["res:720"],  # smallest dimension, so portrait video stays readable
+    })
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.extract_info(url, download=True)
+    except Exception as exc:  # noqa: BLE001 - the transcript may still be enough
+        print(f"[ingest] video track download failed: {exc}")
+    videos = glob.glob(os.path.join(work_dir, "video.*"))
+    return _sample_frames(videos[0], work_dir) if videos else []
+
+
+def _sample_frames(video_path: str, work_dir: str) -> list[str]:
+    """Distinct frames of a video in order, so on-screen titles can be read by the vision model."""
+    frames_dir = os.path.join(work_dir, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video_path],
+            capture_output=True, text=True, timeout=60, check=True)
+        duration = float(probe.stdout.strip())
+        if duration > _MAX_FRAMES_DURATION:
+            print(f"[ingest] video is {duration:.0f}s long; not reading on-screen text")
+            return []
+        rate = min(2.0, _MAX_SAMPLES / max(duration, 1.0))
+        subprocess.run(
+            ["ffmpeg", "-v", "error", "-y", "-i", video_path, "-vf",
+             f"fps={rate:.4f},scale=768:768:force_original_aspect_ratio=decrease,"
+             "mpdecimate=hi=768:lo=320:frac=0.02",
+             "-fps_mode", "vfr", "-q:v", "4", os.path.join(frames_dir, "%04d.jpg")],
+            capture_output=True, text=True, timeout=300, check=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"[ingest] frame sampling failed: {exc} {getattr(exc, 'stderr', '') or ''}")
+        return []
+    frames = sorted(glob.glob(os.path.join(frames_dir, "*.jpg")))
+    distinct = len(frames)
+    if distinct > _MAX_FRAMES:
+        frames = [frames[i * distinct // _MAX_FRAMES] for i in range(_MAX_FRAMES)]
+    print(f"[ingest] video frames: {distinct} distinct, using {len(frames)}")
+    return frames
 
 
 def _scrape_video_page(url: str, work_dir: str) -> dict:
@@ -296,6 +355,8 @@ def _ingest_auto(url: str, work_dir: str) -> dict:
         if transcript:
             texts.append(f"[transcript]\n{transcript}")
     images.extend(media["image_paths"])
+    frames = _ytdlp_frames(url, work_dir, media)
+    images.extend(frames)
 
     host = urlparse(url).netloc.lower()
     if "reddit.com" in host or "redd.it" in host:
@@ -309,26 +370,29 @@ def _ingest_auto(url: str, work_dir: str) -> dict:
             texts.append(scraped["text"])
         images.extend(scraped["image_paths"])
 
-    return _finish(texts, images)
+    return _finish(texts, images, max_images=_MAX_IMAGES + len(frames))
+
+
+def _ytdlp_opts() -> dict:
+    opts = {"quiet": True, "noprogress": True, "no_warnings": True, "ignoreerrors": True}
+    if config.YTDLP_COOKIES and os.path.exists(config.YTDLP_COOKIES):
+        opts["cookiefile"] = config.YTDLP_COOKIES  # login cookies for Instagram/etc.
+    return opts
 
 
 def _download_with_ytdlp(url: str, work_dir: str) -> dict:
     captions: list[str] = []
-    had_media = False
+    entry_count, duration = 0, 0.0
     opts = {
+        **_ytdlp_opts(),
         "outtmpl": os.path.join(work_dir, "%(id)s.%(ext)s"),
         "format": "bestaudio/best",
         "writethumbnail": True,
         "noplaylist": False,
-        "quiet": True,
-        "no_warnings": True,
-        "ignoreerrors": True,
         "postprocessors": [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "128"}
         ],
     }
-    if config.YTDLP_COOKIES and os.path.exists(config.YTDLP_COOKIES):
-        opts["cookiefile"] = config.YTDLP_COOKIES  # login cookies for Instagram/etc.
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -341,11 +405,13 @@ def _download_with_ytdlp(url: str, work_dir: str) -> dict:
         for entry in entries:
             if not entry:
                 continue
-            had_media = True
-            for key in ("title", "description"):
-                val = (entry.get(key) or "").strip()
-                if val:
-                    captions.append(val)
+            entry_count += 1
+            duration += entry.get("duration") or 0
+            title, description = ((entry.get(k) or "").strip() for k in ("title", "description"))
+            # Instagram has no titles; yt-dlp's "Video by <user>" would pose as the post's headline.
+            if description and title.startswith("Video by "):
+                title = ""
+            captions.extend(v for v in (title, description) if v)
 
     audio_paths = sorted(glob.glob(os.path.join(work_dir, "*.mp3")))
     image_paths = [
@@ -356,7 +422,9 @@ def _download_with_ytdlp(url: str, work_dir: str) -> dict:
         "captions": "\n".join(dict.fromkeys(captions)),
         "audio_paths": audio_paths,
         "image_paths": image_paths,
-        "had_media": had_media,
+        "had_media": entry_count > 0,
+        "entry_count": entry_count,
+        "duration": duration,
     }
 
 

@@ -3,6 +3,7 @@
 {% block topbar_title %}<a class="crumb" href="/lists">Lists</a>{{ icon('chevron-right', 14, 'muted') }}<span class="cur" id="crumbName">Loading…</span>{% endblock %}
 {% block actions %}
   <a class="btn outline sm" id="importJob" title="Parse another link or text and add its titles to this list">{{ icon('plus', 15) }}<span class="hide-sm">Add titles</span></a>
+  <button class="btn outline sm" id="addToList" title="Add these titles to another list" hidden>{{ icon('lists', 15) }}<span class="hide-sm">Add to list…</span></button>
   <button class="btn outline sm" id="scheduleJob" hidden></button>
   <button class="btn outline sm" id="rescanJob" title="Re-parse the source and add new titles">{{ icon('refresh', 15) }}<span class="hide-sm">Rescan</span></button>
   <button class="btn danger-ghost sm icon-only" id="removeJob" title="Remove list">{{ icon('trash', 15) }}</button>
@@ -218,6 +219,25 @@
   </div>
 </div>
 
+<dialog id="addToDlg" style="width:min(480px, calc(100vw - 32px))">
+  <div class="dlg-head"><div style="flex:1"><h3>Add to an existing list</h3><p id="addToDesc"></p></div></div>
+  <div class="dlg-body">
+    <div class="field" style="margin-bottom:14px">
+      <label class="label" for="addToTarget">List</label>
+      <select id="addToTarget"></select>
+      <div class="hint">Titles already in that list are skipped.</div>
+    </div>
+    <label style="display:flex; gap:8px; align-items:flex-start; font-size:13px">
+      <input type="checkbox" id="addToRemove" style="margin-top:2px"><span>Remove this list afterwards<span class="muted" id="addToRemoveNote"></span></span>
+    </label>
+  </div>
+  <div class="dlg-foot">
+    <span class="muted" id="addToMsg"></span>
+    <button class="btn outline" id="addToCancel" type="button">Cancel</button>
+    <button class="btn" id="addToGo" type="button">Add titles</button>
+  </div>
+</dialog>
+
 <dialog id="srcDlg" style="width:min(820px, calc(100vw - 32px))">
   <div class="dlg-head"><h3 id="srcTitle">Source text</h3>
     <form method="dialog"><button class="btn ghost sm icon-only" title="Close">{{ icon('x') }}</button></form>
@@ -264,6 +284,7 @@
       renderSource();
       renderScheduleButton();
       renderStatus();
+      renderAddTo();
       if (JOB.status === 'awaiting_approval' || JOB.status === 'done') {
         $('listnameRow').hidden = false;
         $('review').hidden = false;
@@ -355,7 +376,7 @@
         st.innerHTML = ICON('alert') + '<div><b>Parsing failed</b><pre>' + esc(JOB.error || '') + '</pre></div>';
       } else {
         st.innerHTML = '<span class="spinner"></span><div><b>' + esc(JOB.stage || map[JOB.status] || JOB.status) + '</b>' +
-          '<div class="muted">This usually takes 10–60 seconds.</div></div>';
+          '<div class="muted">This usually takes 10–60 seconds; videos can take a little longer.</div></div>';
       }
     }
 
@@ -529,7 +550,49 @@
       JOB = await r.json();
       renderGrid();
       renderStatus();
+      renderAddTo();
     }
+
+    const movable = () => JOB.matches.filter(m => m.state !== 'rejected').length;
+    function renderAddTo() {
+      $('addToList').hidden = !(JOB.status === 'awaiting_approval' || JOB.status === 'done') || !movable();
+    }
+
+    $('addToList').onclick = async () => {
+      const n = movable();
+      $('addToDesc').textContent = 'Copies ' + n + ' title' + (n === 1 ? '' : 's') + ' with their approvals; rejected ones are left out.';
+      $('addToMsg').textContent = '';
+      $('addToGo').disabled = true;
+      $('addToTarget').innerHTML = '<option value="">Loading…</option>';
+      // A published or scheduled list is in use, so keep it unless asked otherwise.
+      const inUse = !!JOB.schedule || (JOB.publishes || []).some(p => p.status === 'ok');
+      $('addToRemove').checked = !inUse;
+      $('addToRemoveNote').textContent = inUse
+        ? ' — its schedule is removed too; published TMDB/Radarr/Kometa lists are not deleted.' : '';
+      $('addToDlg').showModal();
+      try {
+        const jobs = ((await (await fetch('/api/jobs')).json()).jobs || [])
+          .filter(j => j.id !== JOB_ID && (j.count || j.list_name));
+        $('addToTarget').innerHTML = '<option value="">' + (jobs.length ? 'Select a list…' : 'No other lists yet') + '</option>' +
+          jobs.map(j => '<option value="' + esc(j.id) + '">' + esc((j.list_name || j.source_url) + ' — ' + j.count + ' titles') + '</option>').join('');
+      } catch (e) { $('addToMsg').textContent = 'Could not load the lists.'; }
+    };
+    $('addToTarget').onchange = () => { $('addToGo').disabled = !$('addToTarget').value; };
+    $('addToCancel').onclick = () => $('addToDlg').close();
+    $('addToGo').onclick = async () => {
+      $('addToGo').disabled = true;
+      $('addToMsg').textContent = 'Adding…';
+      try {
+        const r = await fetch('/api/jobs/' + JOB_ID + '/add-to', {
+          method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({ target_id: $('addToTarget').value, remove: $('addToRemove').checked })
+        });
+        const d = await r.json();
+        if (r.ok) { location.href = '/job/' + d.id; return; }
+        $('addToMsg').textContent = d.error || 'Failed.';
+      } catch (e) { $('addToMsg').textContent = 'Request failed.'; }
+      $('addToGo').disabled = false;
+    };
 
     async function openSwap(m) {
       swapTarget = m.id;

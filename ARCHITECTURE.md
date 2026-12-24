@@ -60,7 +60,7 @@ single-user home use — no Redis/Celery. Job status polled by the UI (`GET /job
 ### 3a. Ingestion (link → raw text + media)
 | Source | How |
 |---|---|
-| Instagram post/reel, TikTok, YouTube | `yt-dlp` — grabs caption/description + video; `--write-info-json` for metadata |
+| Instagram post/reel, TikTok, YouTube | `yt-dlp` — caption/description, audio (transcribed) and, for videos up to 15 min, distinct frames read by the vision model for on-screen titles. If yt-dlp is blocked, Camoufox renders the page and pulls the embedded mp4 |
 | Telegram post (`t.me/...`) | fetch public web preview HTML; fall back to `yt-dlp` for embedded video |
 | Generic website | `trafilatura` (clean main-content extraction) with `requests` + `bs4` fallback |
 | Images in post | download via yt-dlp/gallery-dl; optional TMDB match by vision LLM/OCR |
@@ -199,7 +199,9 @@ another list are rejected.
 
 ### Adding titles to an existing list
 On Analyze, **Add titles to → Existing list** (or **Add titles** on a list page, which opens
-`/?into=<id>`) calls `POST /api/jobs/<id>/import {url, content_type}` or `{text}`. The source is
+`/?into=<id>`) calls `POST /api/jobs/<id>/import {url, content_type}` or `{text}`. For an
+already-analyzed list, "Add to list…" calls `POST /api/jobs/<id>/add-to {target_id, remove}`, which
+copies its non-rejected matches (state and origin kept) and optionally removes it. The source is
 parsed with the normal pipeline and merged like a rescan (known titles skipped, confident
 matches auto-approved). Each import is recorded in `job_sources` and shown under **Imported
 sources**; Rescan and schedules only re-read the list's main source. The Publish card shows
@@ -307,7 +309,7 @@ services:
    `searchForMovie: true`, skips titles already in the library.
 6. **Kometa**: writes `config/reel-scout-<slug>.yml` (`tmdb_movie` builder) and auto-inserts
    a `- file:` line under `libraries → Films` in `config.yml` (idempotent, preserves comments).
-7. **Vision/OCR**: enabled — post images are sent to the multimodal model alongside text.
+7. **Vision/OCR**: enabled — post images and sampled video frames are sent to the multimodal model alongside text.
 
 ### Remaining action item
 - **PunchPlay credentials**: register an app at https://punchplay.tv/developers and set

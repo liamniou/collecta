@@ -12,7 +12,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 from app import config, main, models
 from app.models import (
-    APPROVED, AWAITING_APPROVAL, Candidate, Job, JobSource, Match, Publish, Schedule, get_session,
+    APPROVED, AWAITING_APPROVAL, REJECTED, REVIEW, Candidate, Job, JobSource, Match, Publish, Schedule, get_session,
 )
 from app.publishers import kometa, radarr, tmdb_list
 
@@ -172,6 +172,56 @@ class ImportTests(unittest.TestCase):
             session.add(Publish(job_id="j1", target="tmdb", status="ok", created_at=synced))
             session.add(Match(job_id="j1", tmdb_id=3, title="New", state=APPROVED))
         self.assertEqual(self.client.get("/api/jobs/j1").json["unsynced"], {"tmdb": 1})
+
+
+class AddToListTests(unittest.TestCase):
+    def setUp(self):
+        _reset_db()
+        self.client = main.app.test_client()
+        with get_session() as session:
+            session.add(Job(id="old", source_url="https://example.com/a", list_name="Old", status=AWAITING_APPROVAL))
+            session.add(Match(job_id="old", tmdb_id=1, title="Shared", state=REJECTED))
+            session.add(Match(job_id="old", tmdb_id=None, title="Mystery", raw_title="Mystery", state=REVIEW))
+            session.add(Job(id="new", source_url="https://example.com/b", list_name="New",
+                            content_type="social_video", status=AWAITING_APPROVAL, source_text="caption"))
+            session.add(JobSource(id=50, job_id="new", url="https://example.com/c", content_type="text", status="ok"))
+            for tmdb_id, title, state, source_id in (
+                    (1, "Shared", APPROVED, None), (None, "Mystery", REVIEW, None), (2, "Dropped", REJECTED, None),
+                    (3, "Swapped", APPROVED, None), (4, "Unsure", REVIEW, 50)):
+                session.add(Match(job_id="new", tmdb_id=tmdb_id, title=title, state=state, source_id=source_id,
+                                  raw_title="Original" if title == "Swapped" else title))
+
+    def _add(self, **body):
+        return self.client.post("/api/jobs/new/add-to", json={"target_id": "old", **body})
+
+    def test_copies_reviewed_titles_with_state_and_origin(self):
+        response = self._add()
+        self.assertEqual((response.status_code, response.json), (200, {"id": "old", "added": 2, "skipped": 2}))
+        with get_session() as session:
+            target = session.get(Job, "old")
+            got = {m.title: m for m in target.matches}
+            self.assertEqual({t: m.state for t, m in got.items()},
+                             {"Shared": REJECTED, "Mystery": REVIEW, "Swapped": APPROVED, "Unsure": REVIEW})
+            urls = {src.id: (src.url, src.added) for src in target.sources}
+            self.assertEqual(urls[got["Swapped"].source_id], ("https://example.com/b", 1))
+            self.assertEqual(urls[got["Unsure"].source_id], ("https://example.com/c", 1))
+            self.assertIn("Original", [c.raw_title for c in target.candidates])
+            self.assertEqual(len(session.get(Job, "new").matches), 5)
+
+    def test_remove_deletes_only_the_analyzed_list(self):
+        self.assertEqual(self._add(remove=True).status_code, 200)
+        with get_session() as session:
+            self.assertIsNone(session.get(Job, "new"))
+            self.assertEqual(len(session.get(Job, "old").matches), 4)
+
+    def test_rejects_invalid_or_busy_targets_without_removing(self):
+        self.assertEqual(self._add(target_id="new", remove=True).status_code, 400)
+        self.assertEqual(self._add(target_id="missing", remove=True).status_code, 404)
+        with get_session() as session:
+            session.get(Job, "old").status = models.INGESTING
+        self.assertEqual(self._add(remove=True).status_code, 409)
+        with get_session() as session:
+            self.assertIsNotNone(session.get(Job, "new"))
 
 
 if __name__ == "__main__":
