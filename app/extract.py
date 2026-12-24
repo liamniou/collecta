@@ -28,6 +28,9 @@ _SYSTEM = (
     "Only include a movie if it is explicitly named in the provided text or clearly "
     "visible in an attached image. NEVER guess, infer, or invent titles, and never "
     "pad the list with famous movies that are not actually the subject. "
+    "A title written on a poster or title card counts even if you do not recognize the film: "
+    "it may be newer than your knowledge, so include it as written with year null, and base "
+    "confidence on how clearly the title is shown, not on whether you know the film. "
     "Prefer the canonical English title. Respond with a single JSON object of the form "
     '{"movies": [{"title": "<title>", "year": <release year or null>, '
     '"confidence": <0..1>, "evidence": "<the line or phrase of the text that names this '
