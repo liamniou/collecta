@@ -15,5 +15,5 @@ python-dotenv==1.0.1
 camoufox[geoip]==0.3.9
 playwright==1.48.0
 docker==7.1.0
-pillow==10.4.0
+pillow==13.0.0
 prometheus-client==0.26.0
